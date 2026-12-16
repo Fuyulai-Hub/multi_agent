@@ -37,6 +37,10 @@ def _clause_index_section(clauses: List[Dict[str, Any]]) -> str:
         "",
         "每个条款要么被某个功能点 ``source_spans`` 引用，要么写入 ``out_of_scope`` 并给出理由；"
         "两份清单合起来必须覆盖下表全部 clause_id。",
+        "引用时只写 clause_id（如 ``\"source_spans\": [\"C-01\", \"C-02\"]``），框架会按编号自动补全"
+        "原文与行号，不要复述 quote。",
+        "输出预算有限，请把篇幅留给覆盖面而非措辞：每个功能点 rules ≤6 条、samples ≤2 条、"
+        "acceptance_criteria ≤3 条，不写重复描述。",
         "",
         "| clause_id | 行号 | 章节 | 原文 |",
         "| --- | --- | --- | --- |",
@@ -78,7 +82,7 @@ class ProductAgent(BaseAgent):
                     "category": "功能/异常/边界",
                     "acceptance": ["功能点级验收要点"],
                     "acceptance_criteria": ["该功能点可验证的验收要点（非空）"],
-                    "source_spans": [{"clause_id": "C-01", "quote": "原始需求条款的原文片段"}],
+                    "source_spans": ["C-01", "C-02"],
                     "ambiguous": False,
                 }
             ],
@@ -112,6 +116,23 @@ class ProductAgent(BaseAgent):
         ]
         return {"requirement_text": text, "source": source, "intent_hint": hint, "images": images}
 
+    def prompt_extra_directive(self, task: NodeTask, perception: Perception) -> str:
+        """brownfield：需求只描述新增功能，既有行为是兼容约束而不是重写对象。"""
+        baseline = perception.found.get("baseline") or {}
+        if not isinstance(baseline, dict) or not baseline.get("applicable"):
+            return ""
+        package = str(baseline.get("package") or "")
+        tests = len(baseline.get("test_files") or [])
+        return (
+            "\n\n## 存量系统基线（brownfield）\n"
+            f"本次是在已有仓库上增量加功能，不是在空白目录从零实现。基线共 "
+            f"{int(baseline.get('file_count') or 0)} 个文件、{tests} 个既有测试。\n"
+            "- 只拆解**新增/变更**的功能点与验收标准；既有行为作为兼容约束，"
+            "不要重新定义为“必须从零重写”。\n"
+            f"- 被测包固定为 `{package or '<未识别>'}`；`package` 字段必须填它。\n"
+            "- 验收标准应能区分“新功能可用”和“原有行为未被破坏”；不要用“重写整个系统”作为验收口径。"
+        )
+
     def build_prompt(self, task: NodeTask, perception: Perception, experience: Any) -> PromptBundle:
         """在通用 Prompt 后追加确定性条款索引（需求原文为空时不追加，Prompt 不变）。"""
         bundle = super().build_prompt(task, perception, experience)
@@ -141,9 +162,18 @@ class ProductAgent(BaseAgent):
         function_points = spec.get("function_points") or []
         if not function_points:
             result.status = "fail"
-            result.error = "需求规格未解析出任何功能点"
+            result.error = "需求规格未解析出任何功能点（模型输出不是合法 JSON，或被输出上限截断）"
             result.summary = result.error
             return
+
+        # 存量基线（brownfield）：包名由框架按仓库结构确定，不允许模型另起新包；
+        # 这条确定性约束避免「加功能」被实现成「旁边再写一个同功能的新包」。
+        baseline = perception.found.get("baseline") or {}
+        if isinstance(baseline, dict) and baseline.get("applicable"):
+            spec["baseline_mode"] = True
+            spec["baseline_digest"] = str(baseline.get("digest") or "")
+            if baseline.get("package"):
+                spec["package"] = str(baseline["package"])
 
         # L3 框架校验（docs/15 §3.2）：delivery_shape 必须在发布前恒定存在且取值受控。
         # 门禁表达式会直接引用该字段，而 expr.py 的 BoolOp 不短路求值——字段缺失会让

@@ -102,30 +102,61 @@ def extract_clauses(text: str) -> List[Dict[str, Any]]:
     clauses: List[Dict[str, Any]] = []
     section = ""
     in_fence = False
+    prev_blank = True      # 上一行是空行/标题/围栏：当前行要另起一条条款
+    prev_table = False     # 上一行是表格行：表格逐行独立，不能互相吞并
     for lineno, raw in enumerate(str(text or "").splitlines(), start=1):
         line = raw.strip()
         if _FENCE.match(raw):
             in_fence = not in_fence
+            prev_blank, prev_table = True, False
             continue
         if in_fence or not line:
+            prev_blank = True
             continue
         if line.startswith("#"):
             section = line.lstrip("#").strip()
+            prev_blank, prev_table = True, False
             continue
         if _is_open_question_section(section) or _is_non_normative_section(section):
+            prev_blank = True
             continue
         if line in {"---", "***", "___"} or re.fullmatch(r"\|?[\s:|-]+\|?", line):
+            prev_blank, prev_table = True, False
             continue
+        is_table = line.startswith("|")
         body = _BULLET.sub("", line).strip()
         if not body:
+            continue
+        # Markdown 硬折行的续行并入上一条（docs/54 实测）：一份 9506 字符的需求被按行
+        # 切成 145 条条款，其中 80 条只是上一行的折叠续行。条款数翻倍会同时抬高 Prompt
+        # 与模型输出（每个 FP 都要引用 clause_id + quote），在 64k 总量预算下直接截断。
+        if (not _BULLET.match(line) and not is_table
+                and not prev_blank and not prev_table
+                and clauses
+                and clauses[-1].get("end_line", clauses[-1].get("line")) == lineno - 1):
+            previous = clauses[-1]
+            previous["text"] = f"{previous['text']}{_join_wrapped(previous['text'], body)}{body}"
+            previous["end_line"] = lineno
+            prev_blank, prev_table = False, False
             continue
         clauses.append({
             "id": f"C-{len(clauses) + 1:02d}",
             "line": lineno,
+            "end_line": lineno,
             "section": section,
             "text": body,
         })
+        prev_blank, prev_table = False, is_table
     return clauses
+
+
+def _join_wrapped(left: str, right: str) -> str:
+    """折叠续行的连接符：两侧都是 ASCII 词字符时补空格，中文断行直接拼接。"""
+    if not left or not right:
+        return ""
+    if left[-1].isascii() and left[-1].isalnum() and right[0].isascii() and right[0].isalnum():
+        return " "
+    return ""
 
 
 def derive_package(spec: Dict[str, Any], text: str) -> Tuple[str, str]:

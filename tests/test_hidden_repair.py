@@ -258,6 +258,35 @@ class TestHidden(unittest.TestCase):
         # 重命名只动 def 行，测试体不变
         self.assertIn("self.assertTrue(True)", out["files"][0]["content"])
 
+    def test_infix_word_mismatch_is_reconciled(self):
+        """中间词差异也要能对齐：labslot-spa-05 实测 plain / plaintext（相似度 0.95）。
+
+        只差一个词的方法名会让整份 68 条用例的隐藏套件无法冻结，三次重生成
+        全部耗在同一次命名对齐上。
+        """
+        from mas.hidden import validate_generated_suite
+        case = {"id": "TH-FP-01-functional-fp02-no-plain-password", "fp_id": "FP-01",
+                "op": "fp02", "name": "no_plain_password", "category": "functional",
+                "call": "run()", "expect": "ok"}
+        suite = '''"""隐藏用例（方法名把 plain 写成了 plaintext）。"""
+import unittest
+
+
+class TestHidden(unittest.TestCase):
+    def test_functional_fp02_no_plaintext_password(self):
+        self.assertTrue(True)
+'''
+        data = {"files": [{"path": "tests/test_hidden.py", "content": suite}],
+                "cases": [case]}
+        spec = {"function_points": [_spec()["function_points"][0]]}
+        out = validate_generated_suite(data, spec)
+        self.assertEqual(out["errors"], [])
+        self.assertEqual(out["reconciled"],
+                         [{"from": "test_functional_fp02_no_plaintext_password",
+                           "to": "test_functional_fp02_no_plain_password"}])
+        self.assertIn("def test_functional_fp02_no_plain_password(",
+                      out["files"][0]["content"])
+
     def test_unrelated_method_name_is_not_reconciled(self):
         """非前后缀关系的错名不能靠重命名蒙混过关（保持原有拒绝口径）。"""
         from mas.hidden import validate_generated_suite

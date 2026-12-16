@@ -401,13 +401,16 @@ class RunWorker:
                 pass
 
         images = payload.get("images") or None
+        base = str(payload.get("base") or "").strip() or None
         leader = Leader(config)
         try:
             if requirement_path:
                 return leader.run(requirement_path, as_text=False, run_id=run_id,
-                                  images=images, registry=self.registry, resume=resume)
+                                  images=images, registry=self.registry, resume=resume,
+                                  base=base)
             return leader.run(requirement, as_text=True, run_id=run_id,
-                              images=images, registry=self.registry, resume=resume)
+                              images=images, registry=self.registry, resume=resume,
+                              base=base)
         except ConfigError as exc:
             # 检查点/需求 hash 不一致属于不可重试：重跑只会得到同一个错误
             raise PermanentTaskError(f"运行无法继续（配置/检查点）：{exc}") from exc

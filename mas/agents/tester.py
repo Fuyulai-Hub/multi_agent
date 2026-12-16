@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import re
 import shutil
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from .. import baseline as baseline_io
 from ..errors import SandboxError
 from ..intent import SHAPE_STRICTNESS, probe_delivery_shape, resolve_delivery_shape, shape_family
 from ..llm import Generation
 from ..prompts import PromptBundle
 from ..schemas import AgentResult, NodeTask
-from ..verifier import TestVerifier, VerificationError
+from ..verifier import TestVerifier, VerificationError, code_tree_hash
 from ..verify.exec import execute_frozen_suite
 from .base import BaseAgent, Perception
 
@@ -25,48 +28,46 @@ _SEVERITY = {"functional": "critical", "exception": "major", "boundary": "major"
 _EXECUTABLE_LANGUAGE = "python"
 
 # Web 交付执行协议（A 档）：delivery_shape == full_stack_ssr 时由 build_prompt 注入。
-# 设计依据 docs/15 补丁 4/A3：证据通道保持"单命令 python 测试文件 → exit_code"不变，
-# 服务在测试进程内起停（端口 0 由 OS 分配），UI 功能点用响应体断言映射进覆盖率门禁。
+# 真实框架（FastAPI/Flask/Django）通常没有 `build_handler` 工厂，测试不能假设交付包可 import；
+# 与 SPA 一样由框架 testkit 托管服务，测试只负责对真实 HTTP 取证（docs/52）。
 _WEB_PROTOCOL = '''## Web 交付执行协议（delivery_shape={shape}，框架按需求规格注入）
 
-被测交付物是 HTTP 服务。测试必须采用「同进程服务生命周期」模板：在测试进程内启动服务、
-发真实请求、断言响应、finally 关停——禁止假设服务已在运行，禁止留下常驻进程。
+被测交付物是服务端渲染的 HTTP 服务。验证方式为对真实 HTTP 取证，服务生命周期由框架托管；
+测试不得假设服务已在运行，也不得自己启动/停止服务。
 
 ```python
-import threading
-import http.client
-from http.server import ThreadingHTTPServer
-from {package_hint} import build_handler   # 被测包公开的处理器工厂（返回 BaseHTTPRequestHandler 子类）
+import unittest
+from mas_testkit import start_service
 
-srv = ThreadingHTTPServer(("127.0.0.1", 0), build_handler())
-threading.Thread(target=srv.serve_forever, daemon=True).start()
-try:
-    conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=5)
-    conn.request("GET", "/")
-    resp = conn.getresponse()
-    body = resp.read().decode("utf-8")
-    assert resp.status == 200 and "期望片段" in body
-finally:
-    srv.shutdown()
-    srv.server_close()
+class TestApi(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.service = start_service()        # 命令由框架注入
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.service.stop()
+
+    def test_functional_home_page(self):
+        resp = self.service.get("/")
+        self.assertEqual(resp.status, 200)
+        self.assertIn("期望片段", resp.text)
 ```
 
 规则（与 execution_protocol 的既有要求叠加，冲突时以本段为准）：
-1. 端口一律绑定 0（OS 分配），避免与并行 run 冲突；每个测试类自建自拆服务，或用
-   setUpClass/tearDownClass 共享一个服务实例。
-2. 页面/UI 功能点的用例 = 对 HTTP 响应的断言：状态码 + SSR 响应体片段
-   （如 `assert "购物车: 2 件" in body`）。需求样例中「GET /path → 200 且 body 含 …」
-   即是这类用例的期望值来源；禁止读取实现代码反推 HTML 结构。
-3. 本模式下测试文件 import http/socket/threading 属需求本身（框架已按需求声明对该类
-   依赖做审查豁免）；其余仍仅用标准库。
-4. test_{{category}}_{{op}}_{{name}} 命名不变；执行与取证由框架 runner 负责——
-   测试文件只定义用例，不要写 main()、结果标记或结果文件；fp_id 由契约 cases
-   元数据绑定。整个套件须在沙箱超时（默认 180 秒）内完成。
-5. files 只写 tests/ 下的测试文件：本角色无写实现代码的权限，写 serve.py/app.py 这类文件
-   会让整个测试节点因权限被拒而失败；服务必须在测试进程内起停，不落成独立文件。
-6. **全部功能点的用例必须写在同一个测试文件里**（如 tests/test_all.py），且每个功能点都要有
-   functional / exception / boundary 三类用例。框架只执行一个测试文件，分散到多个文件会让
-   覆盖率按单文件统计，其余功能点计为未覆盖，覆盖率门禁必然不达标。
+1. `start_service()` 不传参时使用框架注入的 `MAS_SERVICE_CMD`；端口由 testkit 从服务
+   stdout 的 `MAS_UI_PORT=<port>` 行回读，测试**不得写死端口**，也不得自己探测端口。
+2. **禁止** `subprocess` / `os.system` / `os.popen` / `multiprocessing` 自建服务进程：
+   框架会在冻结前静态检出并退回重写。
+3. 服务实例按测试类共享（`setUpClass`/`tearDownClass`），不要每个用例起停一次：
+   冷启动时间计入沙箱超时（默认 180 秒）。断言失败时把 `self.service.logs()` 写进 message。
+4. 页面/UI 功能点的用例 = 对真实 HTTP 响应的断言：状态码 + SSR 响应体片段
+   （如 `assert "购物车: 2 件" in body`）。禁止读取实现代码反推 HTML 结构。
+5. 用例命名 `test_{category}_{op}_{name}`、单文件、三类覆盖、无 `main()`、不写结果文件——
+   证据由框架 runner 汇总。
+6. 交付物必须提供一条可启动命令（优先 `app.py` / `serve.py` / 包 `__main__.py`），
+   启动时绑定端口 0，并在 stdout 打印一行 `MAS_UI_PORT=<实际端口>`。本角色没有写实现
+   代码的权限，不要新建启动文件；启动命令由框架按交付物入口确定性推导。
 '''
 
 # SPA 执行协议（B 档，docs/52）：full_stack_spa 形态注入，替代 A 档的「同进程起 Python 服务」。
@@ -205,9 +206,8 @@ class TesterAgent(BaseAgent):
         与 reviewer 的源码增强同一模式：契约是静态类属性，按需求规格的 delivery_shape
         动态追加协议段并同步落盘留痕；backend_only 任务 Prompt 不变。
 
-        SPA 与 SSR 的执行协议不同（docs/52）：SSR 的交付物是 Python 包，测试同进程
-        ``import`` 起服务；SPA 的后端是 Node/TS，测试**无法** import，只能由框架托管
-        外部进程后打真实 HTTP。用错协议会让 SPA 套件 39 条全挂在 ModuleNotFoundError。
+        SPA 与 SSR 都走框架托管服务（docs/52）：真实框架没有统一的 ``build_handler``
+        可 import，测试只对真实 HTTP 取证；SPA 额外叠加浏览器证据协议。
         """
         bundle = super().build_prompt(task, perception, experience)
         shape, _, _ = resolve_delivery_shape(perception.spec)
@@ -216,11 +216,8 @@ class TesterAgent(BaseAgent):
         if shape == "full_stack_spa":
             section = _SPA_PROTOCOL + _BROWSER_PROTOCOL
         else:
-            manifest = perception.found.get("code_manifest") or {}
-            section = _WEB_PROTOCOL.format(
-                shape=shape,
-                package_hint=str(manifest.get("package") or "被测包"),
-            )
+            # 不用 str.format：协议正文含有 test_{category}_{op}_{name} 这类字面花括号。
+            section = _WEB_PROTOCOL.replace("{shape}", shape)
         bundle.user += "\n\n" + section
         if bundle.path:
             try:
@@ -257,6 +254,36 @@ class TesterAgent(BaseAgent):
         found = getattr(perception, "found", None) or {}
         report = found.get("test_report")
         return report if isinstance(report, dict) else {}
+
+    def _baseline(self, perception: Optional[Perception] = None) -> Dict[str, Any]:
+        """存量基线产物；与 ``_previous_test_report`` 同因同治——先黑板、后感知兜底。"""
+        board = getattr(self.ctx, "blackboard", None)
+        if board is not None and hasattr(board, "get"):
+            try:
+                artifact = board.get("baseline")
+            except Exception:  # noqa: BLE001 - 读取失败按无基线处理
+                artifact = None
+            if isinstance(artifact, dict) and artifact.get("applicable"):
+                return artifact
+        found = getattr(perception, "found", None) or {}
+        artifact = found.get("baseline")
+        return artifact if isinstance(artifact, dict) and artifact.get("applicable") else {}
+
+    def prompt_extra_directive(self, task: NodeTask, perception: Perception) -> str:
+        """brownfield：既有测试只读，新测试必须写全新文件。"""
+        baseline = self._baseline(perception)
+        if not baseline:
+            return ""
+        tests = [str(item) for item in (baseline.get("test_files") or []) if str(item)]
+        listing = "\n".join(f"- {path}" for path in tests[:40]) or "- （基线没有测试文件）"
+        return (
+            "\n\n## 存量基线测试保护（brownfield）\n"
+            "- 以下既有测试文件由框架冻结保护，禁止修改、删除、重命名或覆盖：\n"
+            f"{listing}\n"
+            "- 本次只生成覆盖**新增功能点**的测试，并写入全新的测试文件"
+            "（例如 `tests/test_mas_incremental.py`），不得与上述文件同名。\n"
+            "- 门禁阶段会真实执行仓库既有测试套件；把既有测试改绿不算通过，反而会直接判失败。"
+        )
 
     def _env_probe(self, perception: Optional[Perception]) -> Dict[str, Any]:
         """环境事实（node/浏览器通道）优先取感知，缺失时回落黑板 latest。
@@ -425,8 +452,17 @@ class TesterAgent(BaseAgent):
                     return
             if test_file:
                 try:
+                    # brownfield：只把本轮生成的测试列为权威用例来源；仓库既有测试
+                    # 仍纳入冻结清单（防止被改），但不参与本轮覆盖率/用例绑定。
+                    baseline_now = self._baseline()
+                    protected_now = {str(item).replace("\\", "/")
+                                     for item in (baseline_now.get("test_files") or []) if str(item)}
+                    suite_files = ([path for path, _content in generated_tests
+                                    if path.replace("\\", "/") not in protected_now]
+                                   if baseline_now else None)
                     suite_manifest = verifier.freeze(
-                        test_file, task.iteration, case_meta=data.get("cases") or [])
+                        test_file, task.iteration, case_meta=data.get("cases") or [],
+                        suite_files=suite_files)
                 except VerificationError as exc:
                     result.status, result.error = "fail", f"测试套件冻结失败: {exc}"
                     result.summary = result.error
@@ -490,19 +526,36 @@ class TesterAgent(BaseAgent):
 
         # 3) 沙箱真实执行：执行权交给框架 runner（只跑冻结清单 test_ids），
         #    结果从工作区外的 runner_result.json 读取；stdout 只留作诊断日志。
-        #    SPA 形态把契约里的 ui_service_cmd 注入为 MAS_SERVICE_CMD：套件不自己拼
-        #    启动命令，功能用例、隐藏用例与浏览器检查验的是同一个服务（docs/52）。
-        #    冻结轮次的新生成是空的（test_generation_ignored），命令沿用上一轮报告里记下的
-        #    那份，否则冻结副本会在 ServiceError 上整轮失败。
+        #    full_stack 形态把契约里的 ui_service_cmd 或推导出的入口命令注入为
+        #    MAS_SERVICE_CMD：套件不自己拼启动命令，功能用例、隐藏用例与浏览器检查
+        #    验的是同一个服务（docs/52）。冻结轮次的新生成是空的（test_generation_ignored），
+        #    命令沿用上一轮报告里记下的那份，否则冻结副本会在 ServiceError 上整轮失败。
         service_cmd = [str(part) for part in (data.get("ui_service_cmd") or [])] or [
             str(part) for part in
             ((self._previous_test_report(perception).get("service") or {}).get("command") or [])]
         service_cmd = service_cmd or None
-        if shape == "full_stack_spa" and not service_cmd:
+        # 通道缺陷：没有启动命令时，失败原因在套件/契约而不在交付物，必须按 blocked 记账，
+        # 否则一次 setUpClass 失败会被展开成 N 个交付物缺陷，把 optimize 拖进无意义的循环。
+        channel_blocked_reason = ""
+        if shape_family(shape) == "full_stack" and not service_cmd:
+            # 确定性兜底：启动命令是**执行必需字段**，不能取决于模型这次有没有写。
+            # labslot-spa-06 实测：隐藏套件、实现都正常，只因为契约里漏了 ui_service_cmd，
+            # 66 条用例全部无法执行——又一次把「模型漏字段」变成整轮失败。
+            service_cmd = self._default_service_cmd() or None
+            if service_cmd:
+                self.ctx.events.emit(
+                    "test_service_command_defaulted", agent=self.role_id, node=task.node_id,
+                    iteration=task.iteration, severity="warning",
+                    payload={"command": service_cmd,
+                             "note": "契约未声明 ui_service_cmd，按交付物入口文件确定性推导"},
+                )
+        if shape_family(shape) == "full_stack" and not service_cmd:
+            channel_blocked_reason = f"{shape} 形态缺少可启动入口：测试通道无法启动被测服务"
             self.ctx.events.emit(
                 "test_service_command_missing", agent=self.role_id, node=task.node_id,
                 iteration=task.iteration, severity="error",
-                payload={"note": "SPA 形态未声明 ui_service_cmd：套件无法启动被测服务，"
+                payload={"note": f"{shape} 形态未声明 ui_service_cmd，且交付物里找不到 "
+                                 "app.py/serve.py/包 __main__.py：套件无法启动被测服务，"
                                  "全部用例都会以 ServiceError 失败（契约要求一条命令起整套服务）"},
             )
         execution = execute_frozen_suite(
@@ -606,7 +659,7 @@ class TesterAgent(BaseAgent):
             suite_digest=str(suite_manifest.get("digest") or ""),
             suite_test_ids=[str(item) for item in (suite_manifest.get("test_ids") or [])],
             blocked_reason=(self._root_cause_note(preexec_findings, root_cause)
-                            if root_cause.get("category") else ""),
+                            if root_cause.get("category") else channel_blocked_reason),
         )
 
         # 6) 测试报告（summary 以验证器重算值为准）
@@ -619,6 +672,45 @@ class TesterAgent(BaseAgent):
         }
         if summary["total"]:
             summary["pass_rate"] = round(summary["passed"] / summary["total"], 4)
+
+        # 6.1) 启动入口缺陷（labslot-spa-06 实测）：契约没给 ui_service_cmd，交付物里也
+        # 找不到可启动入口时，测试一条都跑不了。如果只记 blocked，缺陷池为空，
+        # optimize 没有可修项、门禁永远原地打转。这里立**一条**可执行缺陷并把
+        # blocked_reason 一起带上；下一轮只要套件真的跑起来（total>0）就自动闭环。
+        startup_bug_id = "BUG-" + hashlib.sha1(b"tests.startup.entry").hexdigest()[:8]
+        if shape_family(shape) == "full_stack":
+            if not service_cmd:
+                if not any(item.get("id") == startup_bug_id for item in bugs["items"]):
+                    package = self._target_package()
+                    bugs["items"].append({
+                        "id": startup_bug_id,
+                        "test": "tests.startup.entry",
+                        "fp_id": "",
+                        "op": "startup",
+                        "category": "functional",
+                        "severity": "critical",
+                        "symptom": ("交付物没有可启动入口：契约未声明 ui_service_cmd，工作区也没有 "
+                                    f"`{package or '<包名>'}/__main__.py` / `serve.py` / `app.py` 等入口。"
+                                    "若 README 声明 `python -m <包名>`，说明缺 `__main__.py`，"
+                                    "测试无法执行"),
+                        "status": "open",
+                        "detected_iteration": task.iteration,
+                        "detected_test_hash": str(suite_manifest.get("digest") or ""),
+                        "fixed_iteration": None,
+                        "evidence": {"log": f"test_runs/iter{task.iteration:02d}/stdout.txt"},
+                    })
+                    bugs["new"].append(startup_bug_id)
+                    bugs["open"] += 1
+                    bugs["total"] += 1
+            elif summary["total"] > 0:
+                for item in bugs["items"]:
+                    if item.get("id") == startup_bug_id and item.get("status") == "open":
+                        item.update({"status": "fixed", "fixed_iteration": task.iteration,
+                                     "verified_by": "tester",
+                                     "closure_note": "套件已成功启动并执行用例"})
+                        bugs["open"] -= 1
+                        bugs["fixed"] += 1
+                        bugs["closed"] += 1
         attestation_report = {key: value for key, value in attestation.items() if key != "cases"}
         if not attestation.get("valid"):
             # 测试套件自身失效（无记录/协议崩溃/自报不一致/弱断言）允许下轮重新生成；
@@ -692,6 +784,14 @@ class TesterAgent(BaseAgent):
         # 6.5) UI 证据（docs/15 前置 1 / B2）：**任何形态都发布**，值随形态变化。
         # 不发布会让门禁里引用 ui_evidence 的 criterion 因字段缺失判失败（expr BoolOp
         # 不短路），backend_only 的老任务被批量误伤——这是改动前 13 个用例失败的直接根因。
+        if shape == "full_stack_spa" and not (data.get("ui_checks") or []):
+            data["ui_checks"] = self._default_ui_checks()
+            self.ctx.events.emit(
+                "test_ui_checks_defaulted", agent=self.role_id, node=task.node_id,
+                iteration=task.iteration, severity="warning",
+                payload={"checks": len(data["ui_checks"]),
+                         "note": "契约未提供 ui_checks，按最小浏览器冒烟（首页可渲染）取证"},
+            )
         ui_evidence = self._collect_ui_evidence(data, summary, env_probe, verification, shape)
         self.publish(
             "ui_evidence", ui_evidence, task,
@@ -709,17 +809,48 @@ class TesterAgent(BaseAgent):
                          "error": ui_evidence["error"]},
             )
 
+        # 存量基线回归（brownfield）：真实执行旧测试；失败就让测试节点 fail，
+        # 让 optimize 在下一轮拿到明确反馈，而不是等到验收门禁才发现旧行为被改坏。
+        baseline_artifact = self._baseline(perception)
+        baseline_reg: Optional[Dict[str, Any]] = None
+        if baseline_artifact:
+            manifest = baseline_io.load_manifest(self.ctx.run_dir)
+            if manifest is None:
+                baseline_reg = {
+                    "applicable": True, "passed": False, "status": "manifest_missing",
+                    "reason": "基线清单不可读，无法执行回归", "command": [],
+                    "exit_code": None, "total": 0, "failed_count": 0,
+                    "integrity": {"passed": False, "tampered": [], "checked": 0},
+                }
+            else:
+                baseline_reg = baseline_io.run_regression(
+                    manifest, self.ctx.sandbox, self.ctx.config)
+            baseline_reg["code_hash"] = code_tree_hash(self.ctx.sandbox.root)
+            baseline_reg["iteration"] = task.iteration
+            baseline_reg["evaluated_by"] = "tester"
+            self.publish(
+                "baseline_regression", baseline_reg, task,
+                summary=("基线回归通过" if baseline_reg.get("passed") else
+                         f"基线回归未通过（{baseline_reg.get('status') or 'unknown'}）"),
+            )
+            result.artifacts["baseline_regression"] = baseline_reg
+
         # 无证据不得判通过：total==0（测试文件崩溃/未按协议回传）时 failed 也为 0，
         # 原实现据此判 pass 并把 32 个缺陷自动闭环（task04-cpp-probe-02 iter02 实测）。
+        baseline_ok = baseline_reg is None or bool(baseline_reg.get("passed"))
         result.status = ("pass" if summary["total"] > 0 and summary["failed"] == 0
                          and bool(attestation.get("valid"))
                          and negotiation["open"] == 0 and not verification["gap"]
                          and int(ui_evidence.get("failed_asserts", 0)) == 0
+                         and baseline_ok
                          else "fail")
         if verification["gap"]:
             result.error = verification["note"]
         elif not attestation.get("valid"):
             result.error = "测试证据未通过独立验证: " + ", ".join(attestation.get("reasons") or [])
+        elif not baseline_ok:
+            result.error = "基线回归未通过: " + str(
+                (baseline_reg or {}).get("reason") or "旧测试失败")[:300]
         result.summary = (
             f"业务测试：功能 {coverage['functional']['total']} / 异常 {coverage['exception']['total']} / "
             f"边界 {coverage['boundary']['total']} 条用例，通过率 {summary['pass_rate']}，"
@@ -736,6 +867,10 @@ class TesterAgent(BaseAgent):
                + (f"；UI 证据失败断言 {int(ui_evidence.get('failed_asserts', 0))} 条"
                   f"（{ui_evidence.get('error') or ui_evidence.get('mode')}）"
                   if int(ui_evidence.get("failed_asserts", 0)) else ""))
+            + (f"；基线回归 {baseline_reg.get('status')}"
+               f"（exit {baseline_reg.get('exit_code')}，"
+               f"通过 {baseline_reg.get('passed_count', 0)}/{baseline_reg.get('total', 0)}）"
+               if baseline_reg else "")
             + ("" if summary["total"] else "；无执行证据：本轮没有一条用例回传结果，判失败（见 protocol_note 与 test_runs/iter*/stderr.txt）")
         )
         result.events = ["test_passed" if result.status == "pass" else "test_failed"]
@@ -800,11 +935,45 @@ class TesterAgent(BaseAgent):
             return str(manifest["package"]).strip()
         return ""
 
+    def _default_service_cmd(self) -> List[str]:
+        """full_stack 交付的确定性启动命令：优先 `python -m <包名>`，其次仓库根入口脚本。
+
+        只认交付物里真实存在且可判定的入口，不做猜测：找不到就返回空列表，
+        由调用方按「通道阻断」记账（fail-closed），绝不静默跳过用例。
+        """
+        root = Path(getattr(self.ctx.sandbox, "root", "."))
+        python = str(getattr(self.ctx.sandbox, "python", "python"))
+        package = self._target_package()
+        if package and (root / package / "__main__.py").is_file():
+            return [python, "-m", package]
+        for entry in ("serve.py", "server.py", "app.py"):
+            if (root / entry).is_file():
+                return [python, entry]
+        return []
+
+    def _default_ui_checks(self) -> List[Dict[str, Any]]:
+        """ui_checks 缺失时的最小浏览器冒烟：页面能打开且渲染出非空正文。
+
+        它只证明「前端真的跑起来了」，不替代按功能点写的 DOM 断言；但比「没有
+        ui_checks 就整轮判失败」更接近真实结论（labslot-spa-03/06 两次都是模型漏写）。
+        """
+        return [{
+            "name": "首页可访问且渲染出非空正文",
+            "steps": [
+                {"tool": "browser_navigate", "arguments": {"url": "{{base_url}}/"}},
+                {"tool": "browser_evaluate",
+                 "arguments": {"function": (
+                     "() => (document.body && document.body.innerText.trim().length > 0)"
+                     " ? 'rendered' : 'empty'")}},
+            ],
+            "expect": {"contains": "rendered"},
+        }]
+
     def _preexec_diagnosis(self, test_file: str, shape: str = "") -> List[Dict[str, Any]]:
         """执行前对测试文件做 AST 体检，只挑"绕过/依赖沙箱命令白名单外的外部程序"这一类高危项。
 
         复用 reviewer 的审查策略（severity_map 可调），分析失败不影响主流程。
-        ``full_stack_spa`` 额外检查「套件自己 spawn 服务」：该形态的服务只能由框架
+        ``full_stack_*`` 额外检查「套件自己 spawn 服务」：该形态的服务只能由框架
         testkit 托管（docs/52），自建进程会重演裸名 npm / 管道写满两类必然阻断。
         """
         try:
@@ -824,18 +993,24 @@ class TesterAgent(BaseAgent):
                     test_file, self._target_package(), severity))
             except Exception:                   # noqa: BLE001 - 同一原则：诊断不拖垮节点
                 pass
-            if shape == "full_stack_spa":
+            if shape_family(shape) == "full_stack":
                 findings.extend(self.ctx.sandbox.spa_service_bypass_findings(test_file, severity))
+            # 断言写法体检（任何形态都可能出现）：classmethod 里 cls.assertEqual 必抛
+            # TypeError，属于套件自身缺陷，必须在冻结前修掉而不是记成交付物缺陷。
+            findings.extend(self._classmethod_assert_findings(test_file))
         except Exception:                       # noqa: BLE001 - 体检是诊断，不能拖垮测试节点
             return []
-        return [item.to_dict() for item in findings
-                if getattr(item, "rule", "") in ("sandbox_command_bypass",
-                                                 "sandbox_command_unresolved",
-                                                 "windows_spawn_extension",
-                                                 "spawn_unread_pipe",
-                                                 "suite_import_target_missing",
-                                                 "spa_service_self_managed")
-                or str(getattr(item, "rule", "")).endswith("_not_imported")]
+        allowed = ("sandbox_command_bypass", "sandbox_command_unresolved",
+                   "windows_spawn_extension", "spawn_unread_pipe",
+                   "suite_import_target_missing", "spa_service_self_managed",
+                   "unittest_classmethod_assert")
+        out: List[Dict[str, Any]] = []
+        for item in findings:
+            data = item.to_dict() if hasattr(item, "to_dict") else dict(item)
+            rule = str(data.get("rule", ""))
+            if rule in allowed or rule.endswith("_not_imported"):
+                out.append(data)
+        return out
 
     @classmethod
     def _environment_blocked(cls, message: str) -> bool:
@@ -845,7 +1020,9 @@ class TesterAgent(BaseAgent):
 
     # 外部程序在本机不存在的报错特征：命中即判定为环境/构建问题，而不是交付物缺陷
     _MISSING_PROG_PATTERNS = ("filenotfounderror", "winerror 2", "no such file or directory",
-                              "not found", "not recognized")
+                              "not found", "not recognized",
+                              # 测试通道自身故障（如 SPA 缺 ui_service_cmd）同样是通道阻断
+                              "serviceerror", "未提供服务启动命令")
     # 测试套件自身的静态缺陷（可修，不该算环境也不该算交付物）：`<模块>_not_imported`
     _SUITE_DEFECT_SUFFIX = "_not_imported"
     # 精确名匹配的可修套件缺陷：Windows 下用裸名启动 .cmd/.bat 包装脚本必然
@@ -864,9 +1041,58 @@ class TesterAgent(BaseAgent):
     # 冻结前准入拦截 → 带精确修复指令重生成 → 仍不达标就 test_spawn_unrepairable，
     # leader 侧不再按「回退也改不掉」直接 forced fail（见 leader._REPAIRABLE_FAILURE_EVENTS）。
     _SUITE_DEFECT_RULES = ("windows_spawn_extension", "spawn_unread_pipe",
-                           "suite_import_target_missing", "spa_service_self_managed")
+                           "suite_import_target_missing", "spa_service_self_managed",
+                           "unittest_classmethod_assert")
     # 测试文件内联启动外部程序的发现规则（见 Sandbox._command_bypass_findings）
     _BYPASS_RULES = ("sandbox_command_bypass", "sandbox_command_unresolved")
+
+    #: unittest 断言的最少实参个数（不含 self）。通过类对象调用时不会自动补 self，
+    #: 因此 `cls.assertEqual(a, b)` 一定少一个参数——labslot-spa-04 的 55/60 条用例
+    #: 就栽在 `@classmethod` 辅助方法里这么写，全部 TypeError，却被记成 55 个交付物缺陷。
+    _ASSERT_ARITY = {
+        "assertEqual": 2, "assertNotEqual": 2, "assertIn": 2, "assertNotIn": 2,
+        "assertIs": 2, "assertIsNot": 2, "assertIsNone": 1, "assertIsNotNone": 1,
+        "assertTrue": 1, "assertFalse": 1, "assertGreater": 2, "assertGreaterEqual": 2,
+        "assertLess": 2, "assertLessEqual": 2, "assertAlmostEqual": 2,
+    }
+
+    def _classmethod_assert_findings(self, test_file: str) -> List[Dict[str, Any]]:
+        """冻结前静态检出「classmethod 里用 cls.assertXxx 少传 self」的必错写法。"""
+        path = Path(getattr(self.ctx.sandbox, "root", ".")) / str(test_file)
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+        except (OSError, SyntaxError, ValueError):
+            return []
+        findings: List[Dict[str, Any]] = []
+        for cls_node in [node for node in ast.walk(tree) if isinstance(node, ast.ClassDef)]:
+            for func in [node for node in cls_node.body
+                         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]:
+                if not any(isinstance(d, ast.Name) and d.id == "classmethod"
+                           for d in func.decorator_list):
+                    continue
+                for call in [node for node in ast.walk(func) if isinstance(node, ast.Call)]:
+                    target = call.func
+                    if not (isinstance(target, ast.Attribute)
+                            and isinstance(target.value, ast.Name)
+                            and target.value.id == "cls"
+                            and target.attr in self._ASSERT_ARITY):
+                        continue
+                    required = self._ASSERT_ARITY[target.attr] + 1   # 补回隐式 self
+                    if len(call.args) < required:
+                        findings.append({
+                            "rule": "unittest_classmethod_assert",
+                            "severity": "major",
+                            "file": str(test_file),
+                            "line": int(getattr(call, "lineno", 0)),
+                            "symbol": target.attr,
+                            "message": (
+                                f"`@classmethod` 里 `cls.{target.attr}(...)` 只传了 "
+                                f"{len(call.args)} 个位置参数，需要 {required} 个（含隐式 self）："
+                                "通过类对象取到的是未绑定函数，运行必抛 TypeError。"
+                                f"改成实例方法（首参 self、调用处 self.{target.attr}）"
+                                f"或直接 `self.{target.attr}(...)`。"),
+                        })
+        return findings
 
     @classmethod
     def _bypass_programs(cls, findings: List[Dict[str, Any]]) -> List[str]:
@@ -1261,8 +1487,12 @@ class TesterAgent(BaseAgent):
         gaps.extend(f"unbound_method:{method}" for method in sorted(defined - declared))
         return gaps
 
-    def _clear_foreign_tests(self, task: NodeTask, declared: Any) -> List[str]:
+    def _clear_foreign_tests(self, task: NodeTask, declared: Any,
+                             protected: Any = None) -> List[str]:
         """首次冻结前清除 tests/ 下非本套件声明的外来 .py（研发自测等）。
+
+        ``protected``（brownfield）：仓库基线自带的测试文件。它们不是本轮生成套件，
+        但必须原样保留并由门禁单独回归——删除它们等于删掉旧系统的验收证据。
 
         developer.can_write_tests=true，研发自测文件会留在 tests/；它们不遵循
         test_{category}_{op}_{name} 命名、没有 cases 元数据，冻结会把整个 tests/
@@ -1273,6 +1503,7 @@ class TesterAgent(BaseAgent):
         绑定，保留以免破坏测试包导入。
         """
         declared_set = {str(path).replace("\\", "/") for path in (declared or ())}
+        protected_set = {str(path).replace("\\", "/") for path in (protected or ())}
         tests_dir = self.ctx.sandbox.root / "tests"
         if not tests_dir.is_dir():
             return []
@@ -1281,7 +1512,8 @@ class TesterAgent(BaseAgent):
             if "__pycache__" in path.parts:
                 continue
             relative = path.relative_to(self.ctx.sandbox.root).as_posix()
-            if relative in declared_set or path.name == "__init__.py":
+            if (relative in declared_set or relative in protected_set
+                    or path.name == "__init__.py"):
                 continue
             try:
                 path.unlink()
@@ -1306,15 +1538,27 @@ class TesterAgent(BaseAgent):
         单文件被权限守卫拒绝时跳过并如实记账，不让整个测试节点崩掉（契约诱导模型输出
         tests/ 之外的 serve.py 时实测过）。冻结前的修复重生成走同一入口，避免两套写入逻辑。
         """
+        baseline = self._baseline()
+        protected = {str(item).replace("\\", "/")
+                     for item in (baseline.get("test_files") or []) if str(item)}
         self._clear_foreign_tests(task, [
             str(item["path"]) for item in (data.get("files") or [])
             if isinstance(item, dict) and str(item.get("path", "")).startswith("tests/")
-        ])
+        ], protected=protected)
         test_file = ""
         for file_item in data.get("files", []):
             if not isinstance(file_item, dict) or not file_item.get("path"):
                 continue          # 契约外防御：跳过结构非法的文件项，不让整个节点崩溃
             path = str(file_item["path"])
+            if path.replace("\\", "/") in protected:
+                # brownfield：既有测试是旧系统的验收证据，不允许被本轮生成覆盖。
+                self.ctx.events.emit(
+                    "test_baseline_file_protected", agent=self.role_id, node=task.node_id,
+                    iteration=task.iteration, severity="error",
+                    payload={"path": path,
+                             "note": "生成方试图覆盖基线测试文件，已拒绝；新测试必须写入新文件"},
+                )
+                continue
             try:
                 self.sandbox_write(path, str(file_item["content"]))
             except SandboxError as exc:
@@ -1397,12 +1641,18 @@ class TesterAgent(BaseAgent):
             "不要 import 工作区里不存在的被测包——先确认交付里真的有这个 Python 包，"
             "没有就改成对交付自带的公开接口发真实请求（标准库 http.client / 读文件 / 命令行），"
             "cases 原样回填上一轮元数据，不要留空。"
-            + ("\n\n本需求是前后端分离（full_stack_spa）：**禁止**任何自建服务进程的写法"
+            + ("\n\n本需求是前后端应用（full_stack）：**禁止**任何自建服务进程的写法"
                "（subprocess / os.system / os.popen / multiprocessing）。改用框架托管："
                "`from mas_testkit import start_service`，setUpClass 里 `cls.service = start_service()`、"
                "tearDownClass 里 `cls.service.stop()`，断言用 `cls.service.get('/api/...')` 的"
                "status/text/json；启动命令与端口由框架注入与回读，测试里不要出现端口字面量。"
                if any(str(item.get("rule")) == "spa_service_self_managed" for item in blocking)
+               else "")
+            + ("\n\n套件里有 `@classmethod` 辅助方法直接写 `cls.assertEqual(...)`：在类对象上取到的是"
+               "未绑定函数，运行必抛 TypeError（少 self）。把这些辅助方法改成普通实例方法"
+               "（首参 self，调用处 `self.xxx(...)`），或改用 `self.assertEqual(...)`；"
+               "不要删减用例或放宽断言。"
+               if any(str(item.get("rule")) == "unittest_classmethod_assert" for item in blocking)
                else "")
         )
         bundle = PromptBundle(
@@ -1427,9 +1677,12 @@ class TesterAgent(BaseAgent):
         # cases，_ensure_full_coverage 刚校验过的三类覆盖会被悄悄改写，而冻结会把它写进死档。
         preserved_cases = ((generation.data.get("cases") if isinstance(generation.data, dict)
                             else None) or data.get("cases") or [])
-        data = repaired.data
+        # 与覆盖修复同一口径：修复轮只产出 files/cases，直接替换会丢掉
+        # ui_service_cmd / ui_checks（labslot-spa-03 实测 66 条用例全挂在 setUpClass）。
+        data = {**(data or {}), **repaired.data}
         data["cases"] = preserved_cases
         generation = repaired
+        generation.data = data
         new_file = self._write_test_files(task, data, result)
         if result.status == "fail":
             return test_file, data, generation
@@ -1455,6 +1708,44 @@ class TesterAgent(BaseAgent):
             )
         return test_file, data, generation
 
+    def _prune_unbound_cases(self, data: Dict[str, Any]) -> int:
+        """丢弃「测试文件里没有对应方法」的 cases 元数据，返回丢弃条数。
+
+        纯元数据无法执行，也无法进冻结清单；留着只会让 1:1 绑定校验失败。
+        文件无法解析时不动任何状态（语法错误由冻结阶段精确报错）。
+        """
+        files = data.get("files")
+        methods: set = set()
+        for item in files or []:
+            if not isinstance(item, dict):
+                continue
+            path = str(item.get("path") or "")
+            content = str(item.get("content") or "")
+            if not path.startswith("tests/") or not path.endswith(".py") or not content:
+                continue
+            try:
+                tree = ast.parse(content)
+            except SyntaxError:
+                continue
+            for _class_name, method_name in TestVerifier.iter_test_methods(tree):
+                methods.add(method_name)
+        cases = data.get("cases")
+        if not methods or not isinstance(cases, list):
+            return 0
+        kept = []
+        for case in cases:
+            if not isinstance(case, dict):
+                continue
+            method = "test_" + "_".join(
+                part for part in (str(case.get("category") or ""), str(case.get("op") or ""),
+                                  str(case.get("name") or "")) if part)
+            if method in methods:
+                kept.append(case)
+        dropped = len(cases) - len(kept)
+        if dropped > 0:
+            data["cases"] = kept
+        return dropped
+
     def _ensure_full_coverage(
         self,
         task: NodeTask,
@@ -1468,6 +1759,18 @@ class TesterAgent(BaseAgent):
         返回 (data, generation)；修复失败时置 result.status=fail（不冻结任何套件）。
         """
         fp_ids = [str(fp.get("id") or "") for fp in fps if fp.get("id")]
+        # 以**可执行文件**为准裁剪元数据：模型常生成比文件方法更多的 cases
+        # （labslot-spa-07 实测：144 条元数据 vs 文件里 60 余个方法），严格 1:1 会把
+        # 整份套件判死并触发整份重生成，而重生成又会引入新的漂移。没有对应方法的
+        # 元数据本来也无法执行，丢弃并留痕；覆盖缺口按真实可跑的用例重算。
+        pruned = self._prune_unbound_cases(data)
+        if pruned:
+            self.ctx.events.emit(
+                "test_cases_pruned", agent=self.role_id, node=task.node_id,
+                iteration=task.iteration, severity="warning",
+                payload={"dropped": pruned, "kept": len(data.get("cases") or []),
+                         "note": "元数据多于测试文件方法：丢弃没有对应方法、本就无法执行的用例"},
+            )
         gaps = self._coverage_gaps(data.get("cases"), fps) \
             + self._binding_gaps(data.get("files"), data.get("cases"), fp_ids)
         if not gaps:
@@ -1546,7 +1849,14 @@ class TesterAgent(BaseAgent):
                 result.error = "测试覆盖率修复未返回可解析的 JSON: " + str(generation.error or "")
                 result.summary = result.error
                 return data, generation
-            data = generation.data
+            # 合并而非替换：修复轮的输出契约只有 files/cases，直接 data = generation.data
+            # 会把 ui_service_cmd / ui_checks / 协商结论等字段整批丢掉——labslot-spa-03
+            # 实测：覆盖修复后 SPA 启动命令消失，66 条用例全在 setUpClass 报
+            # 「未提供服务启动命令」，并被误记成 66 个交付物缺陷。
+            merged = dict(data)
+            merged.update(generation.data)
+            data = merged
+            generation.data = data
             attempt += 1
             gaps = self._coverage_gaps(data.get("cases"), fps) \
                 + self._binding_gaps(data.get("files"), data.get("cases"), fp_ids)

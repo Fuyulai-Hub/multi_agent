@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .. import compress
+from ..artifacts import OPTIONAL_ARTIFACTS
 from ..config import NodeConfig
 from ..errors import RunCanceledError, SandboxError
 from ..llm import Generation, LLMClient
@@ -140,6 +141,13 @@ REACT_DIRECTIVE = (
 REACT_CLOSING_DIRECTIVE = (
     "【ReAct 步数已用尽】请立即停止探索，按交付契约输出**完整**的最终 JSON 结论："
     "所有文件都要给出完整内容，不得省略、不得用占位符或注释代替，不要再请求任何工具。"
+)
+
+REACT_JSON_RECOVERY_DIRECTIVE = (
+    "【上一条输出不是合法 JSON，已被输出上限截断】请重新输出**仅一个 JSON 对象**，"
+    "不要写任何思考过程或解释文字。为避免再次截断，本次必须压缩篇幅："
+    "`source_spans` 只写 `clause_id`（不要复述原文 quote）；每个功能点最多 2 条 samples、"
+    "3 条 acceptance_criteria、6 条 rules；功能点数量与条款覆盖不得减少。"
 )
 
 
@@ -375,6 +383,24 @@ class BaseAgent:
                     recovered = recover_final_json(generation.text)
                     if recovered is not None:
                         generation.data = recovered
+                if generation.data is None and generation.text:
+                    # 仍不可解析：正文多半被输出上限截断（本端点长 JSON 必然发生）。
+                    # 带 tools 的请求不下发 response_format，且 Prompt 多出工具 schema，
+                    # 预算更紧；这里改用**不带 tools** 的一次生成，由 response_format
+                    # 强制 JSON，并附压缩指令把预算让给正文（docs/54 实测）。
+                    self.ctx.events.emit(
+                        "react_final_unparsable", agent=self.role_id, node=task.node_id,
+                        iteration=task.iteration, severity="warning",
+                        payload={"step": step, "chars": len(generation.text),
+                                 "finish_reason": generation.finish_reason,
+                                 "note": "收敛轮输出解析失败，改走无工具 JSON 恢复轮"},
+                    )
+                    generation = self.ctx.llm.generate(
+                        self.task_kind_for(task), bundle, context,
+                        extra_messages=extra_messages + [
+                            {"role": "user", "content": REACT_JSON_RECOVERY_DIRECTIVE},
+                        ],
+                    )
                 self.ctx.events.emit(
                     "react_final", agent=self.role_id, node=task.node_id, iteration=task.iteration,
                     payload={"step": step, "thought": self._clip(thought, thought_max),
@@ -605,6 +631,10 @@ class BaseAgent:
     def perceive(self, task: NodeTask) -> Perception:
         names = self.ctx.config.collaboration.perception_of(self.role_id) or list(task.inputs)
         found, missing = self.ctx.blackboard.require(names)
+        # 可选能力产物（baseline / baseline_regression / change_set）在绿地运行里本来就不存在：
+        # 不能把它们算进「缺失产物」，否则所有既有 Prompt 都会多出一段缺失提示。
+        optional = set(OPTIONAL_ARTIFACTS)
+        missing = [name for name in missing if name not in optional]
         # 感知段单产物字符预算：调高前的历史默认 900 会把 12 个功能点的需求规格截到只剩 3 个 FP 片段
         # （attempt03 实测 implement/test 全程信息残缺）；代码默认与当前 system.yaml 实配均为 30000
         # （runtime.prompt_artifact_max_chars 可再调）

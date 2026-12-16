@@ -47,6 +47,12 @@ def build_graph(deps: GraphDeps) -> StateGraph:
             target = node.target(branch)
             if target and target not in TERMINAL:
                 path_map[target] = target
+        # decide() 在「环境/证据通道缺口」或「回退次数耗尽」时会强制收尾到 report
+        # （见 orchestration/decision.py），这个目标不在节点的 transitions 里。
+        # 不显式加入会在 LangGraph 的 conditional edge 解析时报 KeyError: 'report'
+        # （2026-11-27 brownfield 端到端实跑复现：test 节点强制收尾直接崩图）。
+        if "report" in flow.nodes:
+            path_map["report"] = "report"
         builder.add_conditional_edges(node_id, route_from_state, path_map)
 
     return builder

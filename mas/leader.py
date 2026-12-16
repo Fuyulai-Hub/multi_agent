@@ -23,6 +23,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
 
+from . import baseline as baseline_io
 from . import sources
 from .agents import create_agent
 from .artifacts import ArtifactPolicy, gate_config_hash
@@ -399,6 +400,7 @@ class Leader:
         cancel_event: Optional[threading.Event] = None,
         registry: Optional[Any] = None,
         resume: bool = False,
+        base: Optional[str] = None,
     ) -> RunSummary:
         """执行一次完整流水线。
 
@@ -520,6 +522,70 @@ class Leader:
         # llm.tools_enabled=true 时从 MCP 服务拉取工具清单，供 Agent 生成时调用。
         tool_runner = self._build_tool_runner(events)
         ctx.tools = tool_runner
+
+        # ---------------------------------------------------------------- 存量基线（brownfield）
+        # ``--base <repo>``：把已有仓库复制进本次 run 的沙箱，并把文件清单发布到黑板。
+        # 没有 --base 且没有历史清单时，不发布 baseline 产物，后续代码路径与改造前逐字节一致。
+        # 续跑（--resume）以已落盘的清单为准，绝不重新复制——否则会用基线覆盖上一轮的修改。
+        baseline_manifest = baseline_io.load_manifest(run_dir)
+        if baseline_manifest is not None:
+            events.emit(
+                "baseline_reused", agent="leader",
+                payload={"source": str(baseline_manifest.get("source") or ""),
+                         "file_count": int((baseline_manifest.get("stats") or {}).get("file_count") or 0),
+                         "digest": str(baseline_manifest.get("digest") or ""),
+                         "note": "续跑/复用已落盘的基线清单，不重新复制代码"},
+            )
+        elif base and resume_state is not None:
+            # 续跑时沙箱里已经有上一轮的修改；此时再复制基线会覆盖它们。明确忽略并留痕。
+            events.emit("baseline_ignored_on_resume", agent="leader", severity="warning",
+                        payload={"source": str(base),
+                                 "note": "续跑不重新导入基线：以已落盘清单/沙箱现有代码为准"})
+        elif base:
+            baseline_cfg = dict(self.config.runtime.get("baseline") or {})
+            if not bool(baseline_cfg.get("enabled", True)):
+                events.emit("baseline_failed", agent="leader", severity="error",
+                            payload={"source": str(base),
+                                     "error": "runtime.baseline.enabled=false"})
+                return RunSummary(
+                    run_id=run_id, run_dir=str(run_dir), requirement_title="",
+                    verdict="fail", steps=0, rollbacks=0, review_rejections=0,
+                    bugs_total=0, bugs_fixed=0,
+                    error="基线功能已被配置关闭（runtime.baseline.enabled=false）",
+                )
+            base_path = Path(base)
+            if not base_path.is_absolute():
+                # 与 --requirement 同口径：相对路径按项目根解析，不按调用者 cwd。
+                base_path = self.config.project_root / base_path
+            try:
+                baseline_manifest = baseline_io.import_baseline(
+                    base_path, sandbox.root, run_dir, self.config, sandbox=sandbox)
+            except Exception as exc:  # noqa: BLE001 - 基线不可用必须快速失败，不能半开跑
+                events.emit("baseline_failed", agent="leader", severity="error",
+                            payload={"source": str(base), "error": f"{type(exc).__name__}: {exc}"})
+                return RunSummary(
+                    run_id=run_id, run_dir=str(run_dir), requirement_title="",
+                    verdict="fail", steps=0, rollbacks=0, review_rejections=0,
+                    bugs_total=0, bugs_fixed=0,
+                    error=f"基线导入失败: {type(exc).__name__}: {exc}",
+                )
+            events.emit(
+                "baseline_imported", agent="leader",
+                payload={"source": str(base_path.resolve()),
+                         "file_count": int((baseline_manifest.get("stats") or {}).get("file_count") or 0),
+                         "test_files": len(baseline_manifest.get("test_files") or []),
+                         "package": str(baseline_manifest.get("package") or ""),
+                         "test_command": list(baseline_manifest.get("test_command") or []),
+                         "digest": str(baseline_manifest.get("digest") or "")},
+            )
+        if baseline_manifest is not None:
+            baseline_summary = baseline_io.manifest_summary(baseline_manifest)
+            blackboard.publish(
+                "baseline", baseline_summary, producer="leader", node="intake", iteration=0,
+                summary=(f"基线 {baseline_summary['file_count']} 个文件"
+                         f"（包 {baseline_summary.get('package') or '-'}，"
+                         f"测试 {len(baseline_summary.get('test_files') or [])} 个）"),
+            )
 
         # ---------------------------------------------------------------- 输入
         # 输入通道扩展（docs/16 的 03 / 04 文档）：飞书 URL 与「待抽取文档后缀」在 Leader 入口
@@ -800,6 +866,18 @@ class Leader:
             "promoted": len(promoted),
             "canceled": canceled,     # 手动终止的运行只写 run_summary，不落知识库指标
         }
+        baseline_info = blackboard.get("baseline") or {}
+        if isinstance(baseline_info, dict) and baseline_info.get("applicable"):
+            baseline_reg = blackboard.get("baseline_regression") or {}
+            metrics["baseline"] = {
+                "applicable": True,
+                "source": str(baseline_info.get("source") or ""),
+                "file_count": int(baseline_info.get("file_count") or 0),
+                "test_files": len(baseline_info.get("test_files") or []),
+                "regression_passed": bool((baseline_reg or {}).get("passed")),
+                "regression_status": str((baseline_reg or {}).get("status") or ""),
+                "regression_exit_code": (baseline_reg or {}).get("exit_code"),
+            }
         # MQ 传输指标（broker 未接入时不写该字段，metrics 结构与改造前一致）
         mq_metrics = bus.transport_stats()
         if mq_metrics.get("enabled"):
@@ -1180,6 +1258,12 @@ class Leader:
                          "review_code_hash": str(review_binding.get("review_code_hash") or ""),
                          "final_code_hash": str(review_binding.get("final_code_hash") or "")},
             )
+        # 存量基线（brownfield）：只认「基线测试真实执行 + 基线测试文件未被改动」。
+        # 没有 baseline 产物时整段不执行，既有绿地流程的门禁条目与顺序逐字节不变。
+        baseline_artifact = snapshot.get("baseline") if isinstance(snapshot, dict) else None
+        if isinstance(baseline_artifact, dict) and baseline_artifact.get("applicable"):
+            self._gate_baseline(ctx, snapshot, node, task, criteria_results)
+
         all_pass = all(item["passed"] for item in criteria_results)
 
         signoff: Dict[str, Any] = {}
@@ -1243,6 +1327,84 @@ class Leader:
             "status": "pass" if passed else "fail",
             "summary": gate["summary"] if "summary" in gate else ("验收通过" if passed else "验收未通过"),
         }
+
+    def _gate_baseline(
+        self,
+        ctx: AgentContext,
+        snapshot: Dict[str, Any],
+        node: Any,
+        task: NodeTask,
+        criteria_results: List[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """门禁侧的基线证据：重跑/复用旧测试回归，并核验基线测试文件完整。
+
+        tester 在测试节点已跑过一次回归（``baseline_regression`` 带 code_hash）。
+        门禁复用它当且仅当最终代码树 hash 与当时一致；否则当场重跑——绝不拿
+        「改代码之前跑出的回归」给当前代码签字。
+        """
+        sandbox = getattr(ctx, "sandbox", None)
+        root = Path(getattr(sandbox, "root", None) or (Path(ctx.run_dir) / "code"))
+        final_hash = code_tree_hash(root)
+        reg = snapshot.get("baseline_regression") if isinstance(snapshot, dict) else None
+        if not isinstance(reg, dict) or str(reg.get("code_hash") or "") != final_hash:
+            manifest = baseline_io.load_manifest(Path(ctx.run_dir))
+            if manifest is None:
+                reg = {"applicable": True, "passed": False, "status": "manifest_missing",
+                       "reason": "基线清单不可读，无法执行回归",
+                       "integrity": {"passed": False, "tampered": [], "checked": 0}}
+            else:
+                reg = baseline_io.run_regression(manifest, sandbox, self.config)
+                reg["code_hash"] = final_hash
+                reg["iteration"] = int(task.iteration)
+                reg["evaluated_by"] = "gate"
+            ctx.blackboard.publish(
+                "baseline_regression", reg, producer="leader", node=node.id,
+                iteration=task.iteration,
+                summary=("基线回归通过" if reg.get("passed") else
+                         f"基线回归未通过（{reg.get('status') or 'unknown'}）"),
+            )
+        reg = dict(reg or {})
+        # 完整性必须在门禁现场重算：tester 的结果可能早于之后发生的测试文件改动，
+        # 缓存的 integrity 不能作为最终签字依据。
+        manifest = baseline_io.load_manifest(Path(ctx.run_dir)) or {}
+        integrity = baseline_io.check_test_integrity(manifest, root)
+        if not integrity.get("passed"):
+            reg.update({
+                "passed": False,
+                "status": "tampered",
+                "reason": "基线测试文件被修改或删除：" + json.dumps(
+                    integrity.get("tampered") or [], ensure_ascii=False)[:400],
+                "integrity": integrity,
+            })
+        criteria_results.append({
+            "id": "基线测试文件未被修改",
+            "expr": "baseline_regression.integrity.passed == True",
+            "passed": bool(integrity.get("passed")),
+            "value": {"tampered": list(integrity.get("tampered") or []),
+                      "checked": int(integrity.get("checked") or 0)},
+            "reason": "" if integrity.get("passed") else "基线测试文件被修改或删除",
+        })
+        passed = bool(reg.get("passed"))
+        criteria_results.append({
+            "id": "原有系统回归测试通过（基线）",
+            "expr": "execute_baseline_tests(manifest) + exit_code == 0 + baseline_tests_unchanged",
+            "passed": passed,
+            "value": {key: reg.get(key) for key in (
+                "status", "command", "exit_code", "total", "passed_count", "failed_count",
+                "errors", "skipped", "timed_out", "baseline_digest", "code_hash", "reason")},
+            "reason": "" if passed else str(reg.get("reason") or "基线回归未通过")[:500],
+        })
+        ctx.events.emit(
+            "gate_baseline_checked", agent="leader", node=node.id, iteration=task.iteration,
+            severity="info" if passed and integrity.get("passed") else "error",
+            payload={"passed": passed, "status": str(reg.get("status") or ""),
+                     "command": list(reg.get("command") or []),
+                     "exit_code": reg.get("exit_code"),
+                     "total": reg.get("total"), "failed": reg.get("failed_count"),
+                     "tampered": list(integrity.get("tampered") or []),
+                     "code_hash": final_hash},
+        )
+        return reg
 
     def _verify_gate_evidence(self, ctx: AgentContext, snapshot: Dict[str, Any], *,
                               iteration: int) -> Dict[str, Any]:

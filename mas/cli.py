@@ -105,6 +105,8 @@ def _enqueue_run(config: SystemConfig, args: argparse.Namespace) -> int:
         "profile": config.profile,
         "images": list(args.image or []),
     }
+    if getattr(args, "base", None):
+        payload["base"] = str(args.base)
     if args.base_url:
         payload["base_url"] = args.base_url
     try:
@@ -135,7 +137,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     # （行为与改造前一致）。CLI 发起的运行同样可在面板「终止任务」。
     registry = build_registry(config, _resolve_config_dir(args.config))
     summary = leader.run(args.requirement, as_text=args.text, run_id=args.run_id,
-                         images=args.image or None, registry=registry)
+                         images=args.image or None, registry=registry,
+                         base=getattr(args, "base", None))
     print(json.dumps({
         "run_id": summary.run_id,
         "verdict": summary.verdict,
@@ -601,6 +604,8 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--config", default="config", help="配置目录（默认 config）")
     run_p.add_argument("--profile", default=None, help="配置 Profile（strict / lean）")
     run_p.add_argument("--workspace", default=None, help="工作区目录（默认 workspace）")
+    run_p.add_argument("--base", default=None,
+                       help="存量仓库基线目录（brownfield：在已有代码上增量修改，而非从零生成）")
     run_p.add_argument("--run-id", default=None, help="指定运行 ID")
     run_p.add_argument("--image", action="append", default=[],
                        help="需求附图（可重复；后缀限 png/jpg/jpeg/webp/gif，单张 ≤5MB）")

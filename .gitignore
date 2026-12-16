@@ -6,6 +6,7 @@ config/credentials.yaml
 .tmp-verify/
 # 本地临时跑测目录与改动前备份（一次性产物，禁止提交）
 .tmp-*/
+.tmp-*
 .bak-*/
 *.log
 # 端到端实测用的一次性评估工作区（真机跑测证据，不进版本库）

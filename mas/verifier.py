@@ -406,18 +406,32 @@ class TestVerifier:
         iteration: int,
         *,
         case_meta: Optional[Iterable[Dict[str, Any]]] = None,
+        suite_files: Optional[Iterable[str]] = None,
     ) -> Dict[str, Any]:
         """把当前 ``tests/**/*.py`` 冻结为权威套件。
 
         ``case_meta`` 是生成方提交的用例元数据（fp_id/op/name/category）。
         框架用 AST 枚举冻结文件里的 ``test_id``，再把元数据按方法名绑定到
         ``test_id`` 上一起签名——runner 只执行这些 id，fp_id 也以冻结清单为准。
+
+        ``suite_files``（brownfield）：只把**本次生成**的测试文件列为权威用例来源；
+        仓库既有测试仍纳入冻结清单（防止被改），但不参与 test_ids/覆盖率绑定。
+        缺省为 None = 冻结全部 tests/ 并全部参与（与改造前逐字节一致）。
         """
         hashes = self._test_hashes()
         if not hashes:
             raise VerificationError("沙箱 tests/ 下没有任何 .py 测试文件，无法冻结")
         if test_file not in hashes:
             raise VerificationError(f"入口测试文件不在 tests/ 冻结集合内: {test_file}")
+        suite_paths = None
+        if suite_files is not None:
+            suite_paths = sorted({str(path).replace("\\", "/") for path in suite_files if str(path)})
+            missing = [path for path in suite_paths if path not in hashes]
+            if missing:
+                raise VerificationError(
+                    "生成的测试文件不在 tests/ 冻结集合内: " + ", ".join(missing[:8]))
+            if test_file not in suite_paths:
+                raise VerificationError(f"入口测试文件不在本次生成套件内: {test_file}")
         if self.frozen_dir.exists():
             shutil.rmtree(self.frozen_dir)
         self.frozen_dir.mkdir(parents=True, exist_ok=True)
@@ -425,7 +439,7 @@ class TestVerifier:
             target = self.frozen_dir / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(self.sandbox_root / relative, target)
-        test_ids = self._collect_test_ids()
+        test_ids = self._collect_test_ids(suite_paths)
         if not test_ids:
             raise VerificationError("冻结测试文件中没有可枚举的 unittest 用例")
         bound_meta = self._bind_case_meta(test_ids, case_meta)
@@ -456,6 +470,8 @@ class TestVerifier:
             "files": hashes,
             "digest": self._tree_digest(hashes),
             "test_ids": test_ids,
+            # brownfield：权威用例来源（生成的测试文件）；既有测试在 files 里仅为防篡改。
+            "suite_files": suite_paths if suite_paths is not None else sorted(hashes),
             "case_meta": bound_meta,
             "iteration": int(iteration),
             "frozen_at": datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -844,19 +860,27 @@ class TestVerifier:
         except (TypeError, ValueError):
             return default
 
-    def _collect_test_ids(self) -> List[str]:
+    def _collect_test_ids(self, only_files: Optional[Iterable[str]] = None) -> List[str]:
         """用 AST 枚举冻结副本中的 unittest 用例（不执行测试代码）。
 
         收集继承 ``*TestCase`` 的类中 ``test*`` 方法（含经同模块基类间接继承）：
         这正是 ``unittest.TestLoader.loadTestsFromModule`` 会加载的集合（模块级
         ``test_*`` 函数不会被加载）。测试文件若有同名包遮蔽问题，runner 按
         文件路径加载模块，仍能得到这些 id。
+
+        ``only_files``（brownfield）只枚举本次生成的测试文件；``None`` = 全部冻结
+        文件（与改造前一致）。
         """
+        allowed = None
+        if only_files is not None:
+            allowed = {str(item).replace("\\", "/") for item in only_files if str(item)}
         ids: List[str] = []
         for path in sorted(self.frozen_dir.rglob("*.py")):
             if "__pycache__" in path.parts or path.name == "__init__.py":
                 continue
             relative = path.relative_to(self.frozen_dir).as_posix()
+            if allowed is not None and relative not in allowed:
+                continue
             module = relative[:-3].replace("/", ".")
             try:
                 tree = ast.parse(path.read_text(encoding="utf-8"))

@@ -6,8 +6,8 @@
    进程树回收、命令白名单与 PATHEXT 解析；
 2. 框架注入：冻结套件经 runner 执行时，服务命令从 ``MAS_SERVICE_CMD`` 进来、
    日志落到 ``verify_io/``、逐用例记录完整（真 Node 服务端到端）；
-3. 协议提示：SPA 拿到服务托管协议、SSR 仍拿进程内协议（两者不能串）；
-4. 静态规则：SPA 套件自己 spawn 服务会被冻结点名。
+3. 协议提示：SPA 与 SSR 都拿到框架托管服务协议；浏览器证据协议仍只给 SPA；
+4. 静态规则：full_stack 套件自己 spawn 服务会被冻结点名。
 """
 
 from __future__ import annotations
@@ -225,6 +225,19 @@ class TestkitTests(unittest.TestCase):
         self.assertIsNotNone(service.process.poll())          # 已回收
         self.assertIn("MAS_UI_PORT=", self.log.read_text(encoding="utf-8"))
 
+    def test_loopback_url_log_is_accepted(self):
+        """真实框架常打印 `http://127.0.0.1:<port>`；不能因此把可启动服务判成未就绪。"""
+        source = _ECHO_SERVICE.replace(
+            'print("MAS_UI_PORT=%d" % server.server_address[1], flush=True)',
+            'print("Uvicorn running on http://127.0.0.1:%d" % server.server_address[1], flush=True)',
+        )
+        service = self._service(source)
+        try:
+            self.assertGreater(service.port, 0)
+            self.assertEqual(service.get("/api/products").status, 200)
+        finally:
+            service.stop()
+
     def test_log_flood_does_not_deadlock(self):
         """启动日志 200KB+ 也不能卡住：这是 docs/46 里 33 条用例全挂的根因。"""
         started = time.time()
@@ -392,7 +405,7 @@ class _AgentMixin:
 
 
 class ProtocolPromptTests(_AgentMixin, unittest.TestCase):
-    """两套协议不能串：SPA 不许再 `import` 交付包，SSR 也不能改用外部进程。"""
+    """full_stack 协议统一走 testkit；浏览器证据协议仍只给 SPA。"""
 
     def test_spa_protocol_uses_testkit_and_forbids_import(self):
         self.assertIn("from mas_testkit import start_service", _SPA_PROTOCOL)
@@ -401,24 +414,27 @@ class ProtocolPromptTests(_AgentMixin, unittest.TestCase):
         # 浏览器证据协议仍叠加（UI 检查不在本次改动范围）
         self.assertIn("ui_service_cmd", _BROWSER_PROTOCOL)
 
-    def test_ssr_protocol_unchanged(self):
-        self.assertIn("build_handler", _WEB_PROTOCOL)
-        self.assertIn("同进程服务生命周期", _WEB_PROTOCOL)
-        self.assertNotIn("mas_testkit", _WEB_PROTOCOL)
+    def test_ssr_protocol_also_uses_testkit(self):
+        self.assertIn("from mas_testkit import start_service", _WEB_PROTOCOL)
+        self.assertNotIn("build_handler", _WEB_PROTOCOL)
+        self.assertIn("MAS_UI_PORT", _WEB_PROTOCOL)
 
     def test_hidden_prompt_follows_delivery_shape(self):
         common = {"spec": {"title": "商城", "function_points": []}, "clauses": [],
                   "package": "shop"}
         spa = build_generation_prompt(delivery_shape="full_stack_spa", **common)[1]
         ssr = build_generation_prompt(delivery_shape="full_stack_ssr", **common)[1]
+        backend = build_generation_prompt(delivery_shape="backend_only", **common)[1]
         self.assertIn("mas_testkit", spa)
         self.assertIn("MAS_UI_PORT", spa)
-        self.assertNotIn("mas_testkit", ssr)
-        self.assertIn("在测试进程内", ssr)
+        self.assertIn("mas_testkit", ssr)
+        self.assertIn("MAS_UI_PORT", ssr)
+        self.assertNotIn("mas_testkit", backend)
+        self.assertIn("在测试进程内", backend)
 
 
 class SuiteDefectRuleTests(_AgentMixin, unittest.TestCase):
-    """SPA 套件自己 spawn 服务 → 冻结前静态点名，而不是等 39 条全挂。"""
+    """full_stack 套件自己 spawn 服务 → 冻结前静态点名，而不是等 39 条全挂。"""
 
     _BAD = "import subprocess\n\n\ndef test_x():\n    subprocess.Popen(['npm', 'run', 'dev'])\n"
     _CLEAN = (
@@ -446,10 +462,45 @@ class SuiteDefectRuleTests(_AgentMixin, unittest.TestCase):
     def test_preexec_diagnosis_gated_by_shape(self):
         agent = TesterAgent(self.ctx)
         self.sandbox.write_file("tests/test_all.py", self._BAD)
-        rules = {item["rule"] for item in agent._preexec_diagnosis("tests/test_all.py", "full_stack_spa")}
-        self.assertIn("spa_service_self_managed", rules)
-        rules = {item["rule"] for item in agent._preexec_diagnosis("tests/test_all.py", "full_stack_ssr")}
+        for shape in ("full_stack_spa", "full_stack_ssr"):
+            rules = {item["rule"] for item in agent._preexec_diagnosis("tests/test_all.py", shape)}
+            self.assertIn("spa_service_self_managed", rules, shape)
+        rules = {item["rule"] for item in agent._preexec_diagnosis("tests/test_all.py", "backend_only")}
         self.assertNotIn("spa_service_self_managed", rules)
+
+
+class DefaultContractFieldsTests(_AgentMixin, unittest.TestCase):
+    """执行必需字段不能取决于模型这次写没写：缺失时按交付物入口确定性推导。"""
+
+    def _agent(self, package: str = "") -> TesterAgent:
+        agent = TesterAgent(self.ctx)
+        if package:
+            agent._package_hint_manifest = {"package": package}
+        return agent
+
+    def test_service_command_derived_from_package_main(self):
+        (self.sandbox.root / "labslot").mkdir(parents=True)
+        self.sandbox.write_file("labslot/__main__.py", "print('ok')\n")
+        cmd = self._agent("labslot")._default_service_cmd()
+        self.assertEqual(cmd[1:], ["-m", "labslot"])
+        self.assertTrue(cmd[0])
+
+    def test_service_command_falls_back_to_serve_py(self):
+        self.sandbox.write_file("serve.py", "print('ok')\n")
+        cmd = self._agent()._default_service_cmd()
+        self.assertEqual(cmd[1:], ["serve.py"])
+
+    def test_service_command_absent_when_no_entry(self):
+        self.assertEqual(self._agent()._default_service_cmd(), [])
+
+    def test_default_ui_checks_is_render_smoke(self):
+        checks = self._agent()._default_ui_checks()
+        self.assertEqual(len(checks), 1)
+        steps = checks[0]["steps"]
+        self.assertEqual([step["tool"] for step in steps],
+                         ["browser_navigate", "browser_evaluate"])
+        self.assertIn("{{base_url}}", steps[0]["arguments"]["url"])
+        self.assertIn("rendered", checks[0]["expect"]["contains"])
 
 
 if __name__ == "__main__":      # pragma: no cover

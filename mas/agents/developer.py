@@ -36,7 +36,7 @@ class DeveloperAgent(BaseAgent):
             "requirement_coverage": [{"id": "FP-01", "target": "模块.函数"}],
         },
         "default": {
-            "mode": "first|rework|fix",
+            "mode": "first|incremental|rework|fix",
             "package": "",
             "files": [{"path": "", "content": ""}],
             "fp_mapping": {"FP-01": "pkg/core.py::function_name"},
@@ -52,6 +52,11 @@ class DeveloperAgent(BaseAgent):
         if node_id == "optimize":
             # 修复/优化节点永远走 fix 通道：绝不重新引入已修复的缺陷
             return "fix"
+        baseline = perception.found.get("baseline") or {}
+        if (isinstance(baseline, dict) and baseline.get("applicable")
+                and not perception.found.get("code_manifest")):
+            # 存量基线首轮：在既有仓库上增量修改，而不是从零生成。
+            return "incremental"
         bugs = perception.found.get("bug_reports") or {}
         if int(bugs.get("open", 0) or 0) > 0:
             return "fix"
@@ -74,6 +79,7 @@ class DeveloperAgent(BaseAgent):
                           if item.get("status") == "open"],
             "review_findings": review.get("blocking_items") or review.get("findings") or [],
             "test_report": perception.found.get("test_report") or {},
+            "baseline": perception.found.get("baseline") or {},
             "node": task.node_id,
             "iteration": task.iteration,
         }
@@ -105,10 +111,50 @@ class DeveloperAgent(BaseAgent):
         """
         if task.node_id not in ("implement", "optimize"):
             return ""
-        if self._mode(perception, task.node_id) == "first":
+        mode = self._mode(perception, task.node_id)
+        if mode == "incremental":
+            block = self._baseline_source_block(perception)
+        elif mode == "first":
+            block = ""
+        else:
+            manifest = perception.found.get("code_manifest") or {}
+            block = self._current_source_block(manifest)
+        return block + self._baseline_regression_directive(perception)
+
+    def _baseline_regression_directive(self, perception: Perception) -> str:
+        """把「旧测试挂了」的确定性证据直接放进研发 Prompt，而不是只靠泛化的回退原因。"""
+        reg = perception.found.get("baseline_regression") or {}
+        if not isinstance(reg, dict) or not reg.get("applicable") or reg.get("passed"):
             return ""
-        manifest = perception.found.get("code_manifest") or {}
-        return self._current_source_block(manifest)
+        tail = str(reg.get("stderr_tail") or reg.get("stdout_tail") or "")[-2000:]
+        return (
+            "\n\n## 基线回归失败（必须先恢复旧行为）\n"
+            f"- 状态：{reg.get('status') or 'failed'}；exit_code={reg.get('exit_code')}；"
+            f"通过 {reg.get('passed_count', 0)}/{reg.get('total', 0)}。\n"
+            f"- 命令：`{' '.join(reg.get('command') or [])}`\n"
+            "- 旧测试文件是只读验收证据：**禁止修改、删除或重写它们**；"
+            "必须改实现让旧行为恢复。\n"
+            "- 失败输出（截断）：\n```\n" + tail + "\n```"
+        )
+
+    def _baseline_manifest(self) -> Dict[str, Any]:
+        """读取 run 目录下的基线全量清单（黑板只存裁剪摘要）。"""
+        from .. import baseline as baseline_io
+        return baseline_io.load_manifest(self.ctx.run_dir) or {}
+
+    def _baseline_source_block(self, perception: Perception) -> str:
+        """brownfield 首轮：注入仓库树 + 相关既有源码 + 增量修改规则。"""
+        from .. import baseline as baseline_io
+        manifest = self._baseline_manifest()
+        if not manifest:
+            return ""
+        baseline_artifact = perception.found.get("baseline") or {}
+        spec = perception.spec or {}
+        text = baseline_io.render_source_block(
+            manifest, self.ctx.sandbox.root, spec, self.ctx.config)
+        if baseline_artifact.get("package"):
+            text = (f"被测包（框架按基线识别）：`{baseline_artifact['package']}`。\n\n" + text)
+        return text
 
     def _current_source_block(self, manifest: Dict[str, Any]) -> str:
         runtime = dict(getattr(getattr(self.ctx, "config", None), "runtime", {}) or {})
@@ -216,6 +262,47 @@ class DeveloperAgent(BaseAgent):
         )
 
     # ---------------------------------------------------------------- 编码实现
+    def _guard_baseline_writes(self, files: List[Dict[str, Any]]) -> None:
+        """brownfield：禁止覆盖基线测试文件（旧系统的验收证据）。"""
+        manifest = self._baseline_manifest()
+        if not manifest:
+            return
+        protected = {str(item) for item in (manifest.get("test_files") or []) if str(item)}
+        violations: List[str] = []
+        for file_item in files or []:
+            if not isinstance(file_item, dict):
+                continue
+            path = str(file_item.get("path") or "").replace("\\", "/")
+            if path not in protected:
+                continue
+            try:
+                current = self.ctx.sandbox.read_file(path)
+            except Exception:  # noqa: BLE001 - 读不到按缺失处理
+                current = None
+            if current != str(file_item.get("content") or ""):
+                violations.append(path)
+        if violations:
+            raise ValueError(
+                "禁止修改基线测试文件（它们在门禁阶段用于回归旧行为）："
+                + ", ".join(violations[:8])
+                + "；新测试会由测试 Agent 写入新文件")
+
+    def _publish_change_set(self, task: NodeTask, result: AgentResult) -> Dict[str, Any]:
+        """计算并发布相对基线的变更集（确定性，不采信模型自报）。"""
+        from .. import baseline as baseline_io
+        manifest = self._baseline_manifest()
+        if not manifest:
+            return {}
+        changes = baseline_io.compute_changes(manifest, self.ctx.sandbox.root)
+        counts = changes.get("counts") or {}
+        self.publish(
+            "change_set", changes, task,
+            summary=(f"相对基线：新增 {counts.get('added', 0)} / 修改 {counts.get('modified', 0)} / "
+                     f"删除 {counts.get('deleted', 0)}"),
+        )
+        result.artifacts["change_set"] = changes
+        return changes
+
     def _write_files(self, files: List[Dict[str, Any]], task: NodeTask, result: AgentResult) -> List[str]:
         written = []
         for file_item in files or []:
@@ -398,9 +485,19 @@ class DeveloperAgent(BaseAgent):
             result.status, result.error = "fail", "实现未产出任何文件"
             result.summary = result.error
             return
+        self._guard_baseline_writes(files)
         written = self._write_files(files, task, result)
-        package = data.get("package") or self.ctx.config.llm.get("offline", {}).get("package_name", "delivery")
+        baseline_artifact = perception.found.get("baseline") or {}
+        baseline_package = (str(baseline_artifact.get("package") or "")
+                            if isinstance(baseline_artifact, dict) else "")
+        package = (data.get("package") or baseline_package
+                   or self.ctx.config.llm.get("offline", {}).get("package_name", "delivery"))
         self_check = self._self_check(package, task, written)
+        change_set = self._publish_change_set(task, result)
+        mode = data.get("mode") or context.get("mode") or "first"
+        if (isinstance(baseline_artifact, dict) and baseline_artifact.get("applicable")
+                and mode == "first"):
+            mode = "incremental"
         stats = self.ctx.sandbox.code_stats(written)
         manifest = {
             "package": package,
@@ -410,7 +507,11 @@ class DeveloperAgent(BaseAgent):
             "fp_mapping": data.get("fp_mapping", {}),
             "self_check": self_check,
             "shape_probe": self._shape_probe(perception.spec, written),
-            "mode": data.get("mode", context.get("mode")),
+            "mode": mode,
+            "baseline_mode": bool(isinstance(baseline_artifact, dict)
+                                  and baseline_artifact.get("applicable")),
+            "baseline_digest": str((baseline_artifact or {}).get("digest") or ""),
+            "change_set": change_set,
             "defects_injected": data.get("defects_injected", []),
             "notes": data.get("notes", ""),
             "file_stats": stats.get("files", []),
@@ -460,9 +561,15 @@ class DeveloperAgent(BaseAgent):
             result.status, result.error = "fail", "修复未产出任何文件"
             result.summary = result.error
             return
+        self._guard_baseline_writes(files)
         written = self._write_files(files, task, result)
-        package = data.get("package") or (perception.found.get("code_manifest") or {}).get("package", "delivery")
+        baseline_artifact = perception.found.get("baseline") or {}
+        package = (data.get("package")
+                   or (perception.found.get("code_manifest") or {}).get("package")
+                   or (baseline_artifact.get("package") if isinstance(baseline_artifact, dict) else "")
+                   or "delivery")
         self_check = self._self_check(package, task, written)
+        change_set = self._publish_change_set(task, result)
 
         open_bugs = context.get("open_bugs") or []
         test_report = perception.found.get("test_report") or {}
@@ -559,6 +666,10 @@ class DeveloperAgent(BaseAgent):
             "self_check": self_check,
             "shape_probe": self._shape_probe(perception.spec, written),
             "mode": "fix",
+            "baseline_mode": bool(isinstance(baseline_artifact, dict)
+                                  and baseline_artifact.get("applicable")),
+            "baseline_digest": str((baseline_artifact or {}).get("digest") or ""),
+            "change_set": change_set,
             "defects_injected": [],
             "notes": data.get("notes", ""),
             "file_stats": stats.get("files", []),

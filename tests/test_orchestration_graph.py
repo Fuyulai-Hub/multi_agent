@@ -80,6 +80,16 @@ class GraphShapeTests(unittest.TestCase):
         self.assertIn(("test", "optimize"), edges)
         self.assertIn(("__start__", self.config.flow.entry), edges)
 
+    def test_escalation_report_edge_drawn(self):
+        """decide() 可强制收尾到 report；该边不在 transitions 里，也必须进图。
+
+        2026-11-27 实测：brownfield 运行在 test 节点回退耗尽 → decide 返回 report，
+        path_map 没有 report 直接 KeyError: 'report'，整张图崩掉。
+        """
+        edges = {(edge.source, edge.target) for edge in self.graph.edges}
+        for node_id in ("test", "review", "acceptance", "optimize"):
+            self.assertIn((node_id, "report"), edges, f"{node_id} → report 未进图")
+
     def test_router_reads_state_only(self):
         state = {"next_node": "test", "steps": 1, "max_steps": 40}
         before = dict(state)

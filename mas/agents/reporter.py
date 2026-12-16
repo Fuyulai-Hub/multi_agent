@@ -93,6 +93,26 @@ class ReporterAgent(BaseAgent):
             f"profile={profile}；gate_config_hash={gate_hash or '-'}）\n\n"
         )
 
+        # 存量基线证据（框架生成，不采信模型自报）：把「改了哪些文件、旧测试是否通过」
+        # 直接写进报告，避免一份 PASS 报告只描述新功能、读者误以为旧行为已验证。
+        facts = context.get("facts") or {}
+        baseline = facts.get("baseline") or {}
+        if isinstance(baseline, dict) and baseline.get("applicable"):
+            changes = facts.get("change_set") or {}
+            counts = (changes or {}).get("counts") or {}
+            reg = facts.get("baseline_regression") or {}
+            header += (
+                "## 存量基线（框架确定性证据）\n\n"
+                f"- 基线来源：`{baseline.get('source') or '-'}`\n"
+                f"- 基线文件：{int(baseline.get('file_count') or 0)} 个；"
+                f"被测包：`{baseline.get('package') or '-'}`\n"
+                f"- 相对基线变更：新增 {counts.get('added', 0)} / 修改 {counts.get('modified', 0)} / "
+                f"删除 {counts.get('deleted', 0)}\n"
+                f"- 基线回归：{reg.get('status') or 'not_run'}"
+                f"（exit {reg.get('exit_code')}，通过 {reg.get('passed_count', 0)}/{reg.get('total', 0)}）\n"
+                f"- 回归命令：`{' '.join(reg.get('command') or baseline.get('test_command') or []) or '-'}`\n\n"
+            )
+
         reports_dir = self.ctx.run_dir / "reports"
         reports_dir.mkdir(parents=True, exist_ok=True)
         report_path = reports_dir / "acceptance_report.md"
@@ -228,6 +248,9 @@ class ReporterAgent(BaseAgent):
             "test": found.get("test_report") or {},
             "bugs": found.get("bug_reports") or {},
             "gate": found.get("acceptance_gate") or {},
+            "baseline": found.get("baseline") or {},
+            "baseline_regression": found.get("baseline_regression") or {},
+            "change_set": found.get("change_set") or {},
             "fixes": fixes,
             "learning": learning,
             "event_stats": stats,
@@ -242,6 +265,7 @@ class ReporterAgent(BaseAgent):
                 "提示词（含经验注入）": "prompts/",
                 "产物版本": "artifacts/",
                 "交付代码": "code/",
+                "基线清单": "baseline/manifest.json",
                 "测试执行日志": "test_runs/",
                 "验收报告": "reports/acceptance_report.md",
             },

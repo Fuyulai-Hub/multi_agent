@@ -81,6 +81,51 @@ llm:
 
 runtime:
   python: "python"
+  # 存量仓库基线（brownfield，CLI --base）：只有显式传 --base 才启用，默认行为不变。
+  # 作用：把既有仓库复制进 run 沙箱 → 研发在既有代码上增量修改 → 门禁真实跑既有测试。
+  baseline:
+    enabled: true
+    # 不进入基线的目录/文件（fnmatch 匹配路径的任意一段）
+    exclude:
+      - ".git"
+      - ".svn"
+      - ".hg"
+      - "__pycache__"
+      - ".pytest_cache"
+      - ".mypy_cache"
+      - ".ruff_cache"
+      - ".tox"
+      - ".nox"
+      - "node_modules"
+      - ".venv"
+      - "venv"
+      - "env"
+      - ".env"
+      - ".env.*"
+      - "*.pem"
+      - "*.key"
+      - "id_rsa*"
+      - "dist"
+      - "build"
+      - ".next"
+      - ".nuxt"
+      - "target"
+      - ".idea"
+      - ".vscode"
+      - ".mas_verify"
+      - "*.pyc"
+      - "*.pyo"
+      - "*.log"
+      - "*.tmp"
+    max_file_bytes: 5242880       # 单文件上限 5MB；超出跳过并记入 excluded
+    max_files: 5000               # 文件数上限；超出截断（防止误指向巨型目录）
+    source_per_file_chars: 24000  # 注入研发 Prompt 的单文件预算
+    source_total_chars: 80000     # 注入研发 Prompt 的源码总预算
+    max_source_files: 40          # 最多注入多少个源码文件
+    test_command: []              # 留空自动探测；也可填 ["python","-m","pytest","-q"]
+    test_timeout: 600             # 基线回归单次超时（秒）
+    require_regression: true      # 基线有测试但回归失败/无法执行 → 门禁失败（fail-closed）
+    allow_no_tests: false         # 基线完全没有测试时，是否允许放行（默认不允许）
   # 编排层固定为 mas/orchestration 的 LangGraph 图（docs/50、docs/53）：节点执行 / 门禁 /
   # 回退复用 leader._execute_node + orchestration.decision.decide，图的边只负责推进下一轮。
   # 2026-11-25 起 legacy 手写循环已删除，配置里不再有 runtime.orchestrator 开关

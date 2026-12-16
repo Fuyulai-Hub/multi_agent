@@ -165,6 +165,66 @@ class ReviewerAgent(BaseAgent):
         policies["severity_map"] = severity_map
         return policies
 
+    @staticmethod
+    def _normalize_rel(value: Any) -> str:
+        path = str(value or "").replace("\\", "/")
+        while path.startswith("./"):
+            path = path[2:]
+        return path
+
+    def _baseline_finding_keys(self) -> set:
+        """基线清单里已有的静态 findings 键：(rule, file, symbol)。
+
+        键里不含行号：模型改动会让行号漂移，按行号比对会把同一个历史问题
+        误判成新问题。symbol 能区分同文件里的不同函数，足以做增量判断。
+        """
+        from .. import baseline as baseline_io
+        manifest = baseline_io.load_manifest(self.ctx.run_dir) or {}
+        keys: set = set()
+        for item in manifest.get("analysis") or []:
+            if not isinstance(item, dict):
+                continue
+            keys.add((
+                str(item.get("rule") or ""),
+                self._normalize_rel(item.get("file")),
+                str(item.get("symbol") or ""),
+            ))
+        return keys
+
+    def _drop_pre_existing(self, findings: List[Dict[str, Any]],
+                           task: Optional[NodeTask] = None) -> List[Dict[str, Any]]:
+        """brownfield：只把**本次新增**的静态问题当阻塞项。
+
+        存量仓库本来就可能违反当前质量门槛（长函数、无类型注解、历史 asyncio 导入）。
+        如果评审把整个文件按新项目标准重算，模型会被要求先还清历史债，回退预算很快耗尽，
+        而这些问题与本次功能无关（2026-11-28 FylHarness 真实运行实测：LLM 判 pass，
+        框架把 `_build_parser` / `_cmd_run` 的历史长函数重算成 3 个阻塞项并驳回）。
+        """
+        keys = self._baseline_finding_keys()
+        if not keys:
+            return findings
+        kept: List[Dict[str, Any]] = []
+        dropped: List[Dict[str, Any]] = []
+        for item in findings:
+            if not isinstance(item, dict):
+                kept.append(item)
+                continue
+            key = (
+                str(item.get("rule") or ""),
+                self._normalize_rel(item.get("file")),
+                str(item.get("symbol") or ""),
+            )
+            (dropped if key in keys else kept).append(item)
+        if dropped and task is not None:
+            self.ctx.events.emit(
+                "review_baseline_findings_ignored", agent=self.role_id,
+                node=task.node_id, iteration=task.iteration, severity="info",
+                payload={"count": len(dropped),
+                         "rules": sorted({str(item.get("rule") or "") for item in dropped}),
+                         "note": "基线已有问题不阻塞本次增量改动；只对新引入的 findings 阻塞"},
+            )
+        return kept
+
     def _exempt_test_style(self, findings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """过滤 tests/ 路径上的风格类 findings（见 _TEST_STYLE_RULES 注释）。"""
         exempt = self.role.policies.get("test_style_rules_exempt")
@@ -229,8 +289,9 @@ class ReviewerAgent(BaseAgent):
             policies = self._analysis_policies(perception.spec)
             analysis = self.ctx.sandbox.analyze(list(manifest.get("files", [])), policies)
             findings = [finding.to_dict() for finding in analysis.findings]
-            findings = self._exempt_test_style(findings)
-            self._emit_test_style_exemption(task, len(analysis.findings) - len(findings))
+            exempted = self._exempt_test_style(findings)
+            self._emit_test_style_exemption(task, len(findings) - len(exempted))
+            findings = self._drop_pre_existing(exempted, task)
             self._emit_exemption_trace(task, perception.spec, findings)
             web_findings = self._web_asset_findings(manifest, policies)
             if web_findings:
@@ -246,6 +307,8 @@ class ReviewerAgent(BaseAgent):
                 "spec": perception.spec,
                 "code_manifest": manifest,
                 "test_report": perception.found.get("test_report") or {},
+                "baseline": perception.found.get("baseline") or {},
+                "change_set": perception.found.get("change_set") or {},
                 "static_analysis": {
                     "findings": findings,
                     "loc": analysis.loc,
@@ -263,6 +326,39 @@ class ReviewerAgent(BaseAgent):
             "review_report": perception.found.get("review_report") or {},
             "bug_reports": perception.found.get("bug_reports") or {},
         }
+
+    def prompt_extra_directive(self, task: NodeTask, perception: Perception) -> str:
+        """brownfield：审查范围是「相对基线的变更」，不是重读整个仓库。"""
+        baseline = perception.found.get("baseline") or {}
+        if not isinstance(baseline, dict) or not baseline.get("applicable"):
+            return ""
+        changes = perception.found.get("change_set") or {}
+        if not isinstance(changes, dict):
+            changes = {}
+        counts = changes.get("counts") or {}
+
+        def _listing(key: str) -> str:
+            items = [str(item) for item in (changes.get(key) or [])]
+            if not items:
+                return "（无）"
+            return "\n".join(f"- {item}" for item in items[:40]) + (
+                f"\n- ...（其余 {len(items) - 40} 项）" if len(items) > 40 else "")
+
+        return (
+            "\n\n## 基线变更审查（brownfield）\n"
+            f"本次是在已有仓库上增量修改（基线 {int(baseline.get('file_count') or 0)} 个文件，"
+            f"包 `{baseline.get('package') or '<未识别>'}`）。框架计算的变更集：\n"
+            f"新增 {counts.get('added', 0)} / 修改 {counts.get('modified', 0)} / "
+            f"删除 {counts.get('deleted', 0)}。\n\n"
+            "### 新增文件\n" + _listing("added") + "\n\n"
+            "### 修改文件\n" + _listing("modified") + "\n\n"
+            "### 删除文件\n" + _listing("deleted") + "\n\n"
+            "审查要求：\n"
+            "1. 审查范围是上述变更及其对既有调用方的影响；未变更文件是既有行为，不要要求重写。\n"
+            "2. 删除既有文件、破坏既有公开 API、修改基线测试文件，一律计为阻塞项。\n"
+            "3. 检查新增文件是否重复实现了仓库里已有的能力（应复用而不是旁路新建）。\n"
+            "4. 基线测试回归由门禁真实执行；不要因为“旧测试没在本次生成”而驳回。"
+        )
 
     # ---------------------------------------------------------------- Prompt 增强
     def build_prompt(self, task: NodeTask, perception: Perception, experience: Any) -> Any:
@@ -290,12 +386,13 @@ class ReviewerAgent(BaseAgent):
             "classes": analysis.classes,
             "functions": analysis.functions,
             "syntax_errors": analysis.syntax_errors,
-            "findings": self._exempt_test_style(
-                [finding.to_dict() for finding in analysis.findings]),
+            "findings": self._drop_pre_existing(
+                self._exempt_test_style(
+                    [finding.to_dict() for finding in analysis.findings])),
         }
         web_findings = self._web_asset_findings(manifest, policies)
         if web_findings:
-            evidence["findings"].extend(web_findings)
+            evidence["findings"].extend(self._drop_pre_existing(web_findings))
         sections = [
             "## 静态分析证据（框架对沙箱真实文件执行的 AST 分析，确定性结果）",
             json.dumps(evidence, ensure_ascii=False, indent=1)[:12000],

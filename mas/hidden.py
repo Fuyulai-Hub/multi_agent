@@ -15,6 +15,7 @@ import ast
 import json
 import re
 import shutil
+from difflib import SequenceMatcher
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -31,13 +32,14 @@ __all__ = [
 _CATEGORIES = ("functional", "exception", "boundary")
 _COMPONENT = re.compile(r"[A-Za-z0-9_]+\Z")
 
-#: 规则 6 按交付形态二选一：SSR/后端交付是 Python 包（同进程起服务）；
-#: 前后端分离交付的后端不是 Python 包，只能由框架 testkit 托管外部进程后打真实 HTTP
-#: （docs/52）。用错规则会让隐藏套件在门禁阶段整轮挂 ModuleNotFoundError。
+#: 规则 6 按交付形态二选一：backend_only 交付是 Python 包（同进程导入）；
+#: full_stack_* 使用真实 Web 框架，没有统一的 build_handler 可 import，只能由框架
+#: testkit 托管外部进程后打真实 HTTP（docs/52）。用错规则会让隐藏套件在门禁阶段
+#: 整轮挂 ModuleNotFoundError，或让服务无法启动。
 _SERVICE_RULE_IN_PROCESS = """6. 测试套件必须在沙箱超时内完成；不得启动常驻进程。若契约声明的是 HTTP 服务，在测试进程内
    用端口 0 启动服务并在 finally 中关闭。"""
 
-_SERVICE_RULE_MANAGED = """6. 测试套件必须在沙箱超时内完成。交付物是前后端分离应用（后端不是 Python 包）：
+_SERVICE_RULE_MANAGED = """6. 测试套件必须在沙箱超时内完成。交付物是 full_stack Web 应用：
    禁止 import 交付包，改用 `from mas_testkit import start_service` 起服务（启动命令由框架注入），
    对真实 HTTP 响应断言；端口由 testkit 从 `MAS_UI_PORT=` 回读，不得写死；
    不得用 subprocess / os.system 自建服务进程。"""
@@ -113,7 +115,7 @@ def build_generation_prompt(
         + "\n\n"
         + _PROTOCOL.replace("{package}", package or "交付包").replace(
             "{service_rule}", _SERVICE_RULE_MANAGED
-            if str(delivery_shape or "") == "full_stack_spa" else _SERVICE_RULE_IN_PROCESS)
+            if str(delivery_shape or "").startswith("full_stack_") else _SERVICE_RULE_IN_PROCESS)
     )
     return _SYSTEM_PROMPT, user
 
@@ -185,6 +187,18 @@ def _collect_test_methods(
     return methods, errors
 
 
+#: 近似方法名对齐的相似度下限（见 _reconcile_method_names 的注释）。
+_NAME_RECONCILE_SIMILARITY = 0.92
+
+
+def _method_category(method: str) -> str:
+    """从 ``test_{category}_{op}_{name}`` 取类别；不符合约定时返回空串（不参与近似对齐）。"""
+    parts = str(method or "").split("_")
+    if len(parts) < 3 or parts[0] != "test":
+        return ""
+    return parts[1] if parts[1] in _CATEGORIES else ""
+
+
 def _reconcile_method_names(
     expected: set, defined: set, files: Iterable[Dict[str, str]],
 ) -> List[Dict[str, str]]:
@@ -195,9 +209,10 @@ def _reconcile_method_names(
     ``..._listing`` vs ``..._listing_success``、``..._present`` vs ``..._present_present``。
     校验器因此把整份套件判死，三次尝试共耗 52 分钟，全部是命名对齐问题而不是验证内容。
 
-    这里只处理**唯一候选且一方是另一方前缀**的情况，且只在源码里改 ``def`` 名一行，
-    不动测试体与断言；找不到唯一候选时保持原错误，交给重生成。这样既不放宽依赖
-    「方法名一一对应」的签名口径，也不允许模糊匹配掩盖真正缺失的用例。
+    这里只处理**唯一候选**的情况：一方是另一方的前缀/后缀，或同类别下相似度 >= 0.92。
+    且只在源码里改 ``def`` 名一行，不动测试体与断言；找不到唯一候选时保持原错误，
+    交给重生成。这样既不放宽依赖「方法名一一对应」的签名口径，也不允许模糊匹配
+    掩盖真正缺失的用例。
     """
     missing = {name for name in expected if name not in defined}
     extras = {name for name in defined if name not in expected}
@@ -210,7 +225,23 @@ def _reconcile_method_names(
             if target.startswith(name) or name.startswith(target)
         ]
         if len(candidates) != 1:
-            continue
+            # 前缀/后缀对不上时，再允许「同一类别 + 高相似度 + 唯一候选」的近似名。
+            # labslot-spa-05 实测：内容全部生成正确，只剩一处中间词差异
+            # （`..._no_plain_password` vs `..._no_plaintext_password`，相似度 0.95），
+            # 三次尝试 15 分钟全部耗在这一次命名对齐上。
+            # 阈值取 0.92：接受 plain/plaintext（0.95），仍拒绝 add_result/add_sum（0.898）
+            # 这类语义不同的错名；跨类别一律不匹配。
+            category = _method_category(target)
+            scored = [
+                (SequenceMatcher(None, target, name).ratio(), name)
+                for name in sorted(extras)
+                if category and _method_category(name) == category
+            ]
+            scored = [(score, name) for score, name in scored
+                      if score >= _NAME_RECONCILE_SIMILARITY]
+            if len(scored) != 1:
+                continue
+            candidates = [scored[0][1]]
         source = candidates[0]
         pattern = re.compile(r"(?m)^(\s*def\s+)" + re.escape(source) + r"(\s*\()")
         hits = 0

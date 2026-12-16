@@ -36,6 +36,11 @@ python -m mas run --requirement examples/requirements/order_pricing_service.md -
 # 需求附图输入（可重复；后缀限 png/jpg/jpeg/webp/gif，单张 ≤5MB）
 python -m mas run --requirement examples/requirements/order_pricing_service.md --image docs/flow.png
 
+# 存量仓库增量开发（brownfield）：在已有系统上加功能，而不是从零生成
+#   --base 指向已有仓库；框架把它复制进本次 run 的沙箱，研发在既有代码上做增量修改，
+#   验收门禁会真实执行仓库原有测试（基线测试被改动即判失败）。
+python -m mas run --requirement examples/requirements/order_pricing_service.md --base ../my-existing-system
+
 # 只入队不执行（需 Redis；由独立 worker 进程消费，API 与运行生命周期解耦）
 python -m mas run --requirement examples/requirements/order_pricing_service.md --enqueue
 python -m mas worker                 # 另起终端：消费任务（心跳/ACK/PEL 认领/重试/死信）
@@ -67,6 +72,27 @@ python frontend/server.py --port 8080
 > 前端服务需要在**项目根目录**下执行，且依赖 `workspace/` 已存在（先用 `python -m mas demo` 或
 > `python -m mas run` 生成一次运行数据），否则会打印提示并以退出码 2 结束。
 > 更多启动方式见下文 [前端面板](#前端面板)。
+
+### 存量仓库增量开发（brownfield，`--base`）
+
+`--base <repo>` 把「已完成系统」变成一条可审计的基线，而不是让模型从零重写：
+
+| 环节 | 真实行为 |
+| --- | --- |
+| 导入 | 复制仓库到 `run/code/`，排除 `.git`/`node_modules`/虚拟环境/缓存/密钥；逐文件 sha256 清单落在 `run/baseline/manifest.json`（沙箱之外，模型不可改） |
+| 需求 | 产品 Agent 只拆新增/变更功能点；被测包由仓库结构**确定性识别**，不允许另起新包 |
+| 实现 | 研发首轮进入 `incremental` 模式：Prompt 注入仓库树 + 与需求相关的既有源码 + 增量修改规则；只输出需要改动的文件 |
+| 测试 | 新测试写入全新文件；仓库既有测试由框架冻结保护，模型改写会被拒绝/恢复 |
+| 回归 | 在沙箱内真实执行原有测试（自动识别 Python pytest / unittest；Node/Java 等栈用 `runtime.baseline.test_command` 显式配置）；测试文件被改即 `tampered` 失败 |
+| 门禁 | 额外两条硬证据：`基线测试文件未被修改`、`原有系统回归测试通过（基线）`；任一不通过则整体失败 |
+| 报告 | 报告开头写入基线来源、变更统计（新增/修改/删除）、回归命令与结果 |
+
+配置在 `config/system.yaml` 的 `runtime.baseline`（源码注入预算、测试命令、超时、是否允许无测试等）。
+默认 `require_regression: true`、`allow_no_tests: false`：**没有旧测试证据就不放行**，避免产出“新功能测试通过、旧行为已坏”的假 PASS。
+
+> 边界：`--base` 是“在已有代码上做增量修改”的工程通道，不承诺模型能理解任意庞大仓库的全部语义；
+> 仓库越大，源码注入预算与回归耗时越需要按项目调整。基线回归依赖沙箱解释器能跑通仓库测试；
+> 缺依赖/缺服务时门禁会如实失败，而不是把“没跑”记成“通过”。
 
 ## 技术栈与依赖（2026-11-25 核对）
 

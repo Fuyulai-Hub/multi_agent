@@ -115,3 +115,24 @@ POST /api/orders {items:[{id,qty}]} → 201 {order_id,total} | 409 库存不足 
 ```
 
 tester 会把 `ui_service_cmd` 原样作为 `MAS_SERVICE_CMD` 交给可见套件、隐藏套件与 UI 检查。
+
+---
+
+## 7. 后续修正（2026-11-27）：SSR 也改为框架托管
+
+`mini_shop_fastapi_ssr` 真实运行暴露了 A 档协议的结构性问题：SSR 模板仍假设交付包公开
+`build_handler`，但 FastAPI/Flask/Django 没有这个统一入口。模型于是让测试用
+`subprocess` 自建服务并写端口正则，正则转义错误后 39 条用例全挂，还被记成 39 个业务缺陷。
+
+修正：
+
+1. `_WEB_PROTOCOL` 与 `_SPA_PROTOCOL` 一样使用 `mas_testkit.start_service()`，SSR 不再
+   import 交付包、不自建服务进程；
+2. `TesterAgent` 对**所有** `full_stack_*` 形态推导/注入 `MAS_SERVICE_CMD`，并在冻结前
+   静态拦截 `subprocess` 自建服务；
+3. 隐藏套件的规则 6 对 `full_stack_*` 统一使用 testkit；
+4. `mas_testkit` 在 `MAS_UI_PORT=` 之外兼容 `http://127.0.0.1:<port>` / `http://localhost:<port>`
+   启动日志，避免真实框架的常规输出被误判为未就绪；
+5. 需求模板明确要求：一条命令启动、绑定端口 0、stdout 立即打印 `MAS_UI_PORT=<port>`。
+
+回归：`python -m pytest tests/ -q` → **797 passed / 16 skipped**。

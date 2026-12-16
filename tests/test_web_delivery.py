@@ -672,18 +672,18 @@ class WebProtocolInjectionTests(_CtxMixin, unittest.TestCase):
         return agent.build_prompt(task, agent.perceive(task), RetrievalResult())
 
     def test_full_stack_injects_protocol(self):
-        """SSR 走进程内协议，SPA 走框架托管服务协议（docs/52 起两者必须分开）。
+        """SSR/SPA 都走框架托管服务协议（docs/52），不再要求 import 交付包。
 
-        改造前两者都用 SSR 的模板（`from {package} import build_handler`），对 Node/TS
-        后端是不可兑现的 import——task12 实测 39 条用例全挂 ModuleNotFoundError，并把
-        归因引向「让 import 成立」，研发被迫把交付改写成 Python 包。
+        真实框架（FastAPI/Flask/Django）没有统一的 `build_handler` 工厂；旧 SSR 模板
+        要求测试自己起服务，mini_shop 实测因此生成自管进程 + 端口正则，39 条用例全挂。
         """
         self.setUp()
         try:
             bundle = self._bundle("full_stack_ssr")
             self.assertIn("Web 交付执行协议", bundle.user)
-            self.assertIn("ThreadingHTTPServer", bundle.user)
-            self.assertIn("from todoweb import build_handler", bundle.user)
+            self.assertIn("from mas_testkit import start_service", bundle.user)
+            self.assertIn("MAS_UI_PORT", bundle.user)
+            self.assertNotIn("import build_handler", bundle.user)
             self.assertIn("沙箱超时", bundle.user)
             self.assertIn("Web 交付执行协议", bundle.path.read_text(encoding="utf-8"))
         finally:
@@ -701,16 +701,17 @@ class WebProtocolInjectionTests(_CtxMixin, unittest.TestCase):
             self.tearDown()
 
     def test_browser_protocol_only_for_spa(self):
-        """ui_service_cmd 的默认值 `python serve.py` 只应在 SPA 形态出现。
+        """SSR 需要服务就绪标记；浏览器 ui_checks 协议仍只给 SPA 形态。
 
-        无条件下发会诱导模型在 files 里输出 serve.py，而 tester 的 can_write_code=false，
-        写入即抛 SandboxError 让整个测试节点崩溃（web_todo_app 真实运行实测 iter1/iter2 全灭）。
+        无条件下发 ui_service_cmd 会诱导模型在 files 里输出 serve.py，而 tester 的
+        can_write_code=false，写入即抛 SandboxError 让整个测试节点崩溃。
         """
         self.setUp()
         try:
             bundle = self._bundle("full_stack_ssr")
             self.assertNotIn("ui_service_cmd", bundle.user)
-            self.assertNotIn("MAS_UI_PORT", bundle.user)
+            self.assertIn("MAS_UI_PORT", bundle.user)
+            self.assertNotIn("ui_checks", bundle.user)
         finally:
             self.tearDown()
         self.setUp()
@@ -718,6 +719,7 @@ class WebProtocolInjectionTests(_CtxMixin, unittest.TestCase):
             bundle = self._bundle("full_stack_spa")
             self.assertIn("ui_service_cmd", bundle.user)
             self.assertIn("MAS_UI_PORT", bundle.user)
+            self.assertIn("ui_checks", bundle.user)
         finally:
             self.tearDown()
 

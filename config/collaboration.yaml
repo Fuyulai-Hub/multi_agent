@@ -11,11 +11,11 @@ collaboration:
     # 否则会出现「规划时不看约束、验收时才发现违反约束」以及「通道可用却被误报为未就绪」。
     # 测试节点曾漏配 env_probe：task12-foodlink-spa-03 实测 env_probe.browser_ui_ready=true，
     # 验收报告却写「浏览器 MCP 未就绪：」，验证缺口被错误归因。
-    product: ["requirement_source", "env_probe"]
-    developer: ["requirement_spec", "solution_design", "code_manifest", "review_report", "test_report", "bug_reports", "acceptance_gate", "env_probe"]
-    reviewer: ["requirement_spec", "solution_design", "code_manifest", "implementation_summary", "bug_reports", "test_report"]
-    tester: ["requirement_spec", "solution_design", "code_manifest", "implementation_summary", "bug_reports", "env_probe"]
-    reporter: ["requirement_spec", "solution_design", "code_manifest", "review_report", "test_report", "bug_reports", "fix_summary", "fix_test_report", "acceptance_gate"]
+    product: ["requirement_source", "env_probe", "baseline"]
+    developer: ["requirement_spec", "solution_design", "code_manifest", "review_report", "test_report", "bug_reports", "acceptance_gate", "env_probe", "baseline", "baseline_regression", "change_set"]
+    reviewer: ["requirement_spec", "solution_design", "code_manifest", "implementation_summary", "bug_reports", "test_report", "baseline", "change_set"]
+    tester: ["requirement_spec", "solution_design", "code_manifest", "implementation_summary", "bug_reports", "env_probe", "baseline"]
+    reporter: ["requirement_spec", "solution_design", "code_manifest", "review_report", "test_report", "bug_reports", "fix_summary", "fix_test_report", "acceptance_gate", "baseline", "baseline_regression", "change_set"]
 
   # 关键事件广播矩阵：让相关 Agent 感知“其他人已完成的工作”
   broadcast:

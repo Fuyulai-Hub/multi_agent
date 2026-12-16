@@ -29,6 +29,7 @@ __all__ = [
     "ArtifactPolicy",
     "ARTIFACT_SCHEMAS",
     "LEADER_ONLY_ARTIFACTS",
+    "OPTIONAL_ARTIFACTS",
     "gate_config_hash",
 ]
 
@@ -41,6 +42,15 @@ LEADER_ONLY_ARTIFACTS = frozenset({
     "acceptance_gate",
     "hidden_test_report",
 })
+
+#: 可选能力产物（brownfield）：只在 ``--base`` 运行时出现，不能写进节点 outputs，
+#: 否则绿地运行会因为「声明了产物但没发布」被 ``require_declared_artifacts`` 判失败。
+#: 这里按发布者放行，ACL 仍然生效（测试方不能伪造研发的变更集，反之亦然）。
+OPTIONAL_ARTIFACTS: Dict[str, Set[str]] = {
+    "baseline": {"leader"},
+    "baseline_regression": {"tester", "leader"},
+    "change_set": {"developer", "leader"},
+}
 
 # 顶层字段 -> 期望类型。bool 必须先于 int 判断（Python 里 bool 是 int 子类）。
 ARTIFACT_SCHEMAS: Dict[str, Dict[str, Any]] = {
@@ -64,6 +74,9 @@ ARTIFACT_SCHEMAS: Dict[str, Dict[str, Any]] = {
     "acceptance_gate": {
         "run_id": str, "passed": bool, "profile": str, "gate_config_hash": str,
     },
+    "baseline": {"applicable": bool, "file_count": int, "test_files": list},
+    "baseline_regression": {"applicable": bool, "passed": bool},
+    "change_set": {"counts": dict},
 }
 
 _TYPE_NAMES = {str: "string", int: "integer", bool: "boolean", list: "array", dict: "object"}
@@ -110,6 +123,10 @@ class ArtifactPolicy:
                 allow.setdefault(str(name), set()).add(str(role_id))
         for name in LEADER_ONLY_ARTIFACTS:
             allow[name] = {"leader"}
+        # 可选能力产物：只放行指定角色，且不要求写进节点 outputs（否则绿地运行
+        # 会因「声明了但没发布」被 require_declared_artifacts 误判）。
+        for name, producers in OPTIONAL_ARTIFACTS.items():
+            allow.setdefault(name, set()).update(producers)
         return cls(allow)
 
     # ---------------------------------------------------------------- 校验

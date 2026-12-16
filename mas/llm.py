@@ -20,6 +20,38 @@ from .prompts import PromptBundle
 __all__ = ["Generation", "LLMClient", "parse_json_block"]
 
 
+def json_looks_truncated(text: str) -> bool:
+    """输出是否「开始写 JSON 但没写完」——用于识别被输出上限截断的长 JSON。
+
+    与「不是 JSON」区分开：模型返回一句普通文本（或短答）时没有 `{`，不算截断，
+    不该触发降级重发（否则正常的非 JSON 任务会被无谓重试）。括号/字符串未闭合
+    说明响应在中途被切断，本端点此时仍报 finish_reason=stop，只能靠结构判断。
+    """
+    if not text or "{" not in text:
+        return False
+    depth = 0
+    in_string = False
+    escaped = False
+    started = False
+    for char in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char == "{":
+            depth += 1
+            started = True
+        elif char == "}" and depth > 0:
+            depth -= 1
+    return bool(started and (depth > 0 or in_string))
+
+
 def parse_json_block(text: str) -> Optional[Dict[str, Any]]:
     """从 LLM 输出中容错地提取首个 JSON 对象。"""
     if not text:
@@ -380,7 +412,13 @@ class LLMClient:
             return True
         if not generation.text:
             return downgraded
-        return bool(downgraded and expect_json and generation.data is None)
+        if expect_json and generation.data is None and (
+                downgraded or json_looks_truncated(generation.text)):
+            # 长 JSON 被输出上限截断时网关仍报 finish_reason=stop（labslot-spa-01/02
+            # 实测：42k/48k token 处中断），只能靠括号闭合判断。首次只对「写了一半的
+            # JSON」重发；降级档沿用既有口径（不可解析就继续升档）。
+            return True
+        return False
 
     def _build_payload(
         self,

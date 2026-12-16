@@ -16,7 +16,7 @@ flow:
       kind: task
       iterable: false
       # env_probe（docs/36）：让需求拆解阶段就看到本机环境能力，避免定出无法验证的形态
-      inputs: ["requirement_source", "env_probe"]
+      inputs: ["requirement_source", "env_probe", "baseline"]
       outputs: ["requirement_spec"]
       transitions: { pass: solution, fail: halt }
       retry: { max_attempts: 1 }
@@ -27,7 +27,7 @@ flow:
       role: developer
       kind: task
       iterable: false
-      inputs: ["requirement_spec", "env_probe"]
+      inputs: ["requirement_spec", "env_probe", "baseline"]
       outputs: ["solution_design"]
       transitions: { pass: implement, fail: halt }
 
@@ -37,7 +37,7 @@ flow:
       role: developer
       kind: task
       iterable: true                     # 可被审查驳回/验收驳回重新进入
-      inputs: ["requirement_spec", "solution_design", "review_report", "bug_reports", "acceptance_gate"]
+      inputs: ["requirement_spec", "solution_design", "review_report", "bug_reports", "acceptance_gate", "baseline", "change_set"]
       outputs: ["code_manifest", "implementation_summary"]
       # 先测试后审查：审查要用「冻结测试真实通过」的证据核验功能点覆盖，
       # 否则 review 时只能看代码清单自报（docs/37 P0-2 的同类漏洞）。
@@ -49,7 +49,7 @@ flow:
       role: tester
       kind: task
       iterable: true
-      inputs: ["requirement_spec", "solution_design", "code_manifest", "env_probe"]
+      inputs: ["requirement_spec", "solution_design", "code_manifest", "env_probe", "baseline"]
       outputs: ["test_report", "bug_reports", "ui_evidence"]
       transitions: { pass: review, fail: optimize }
 
@@ -60,7 +60,7 @@ flow:
       kind: task
       iterable: true
       inputs: ["requirement_spec", "solution_design", "code_manifest", "implementation_summary",
-               "test_report", "bug_reports"]
+               "test_report", "bug_reports", "baseline", "change_set"]
       outputs: ["review_report"]
       # optimize 改完代码会先重跑 test，再重跑 review；旧审查不能给新代码签字。
       transitions: { pass: acceptance, fail: implement }
@@ -71,7 +71,7 @@ flow:
       role: developer
       kind: task
       iterable: true
-      inputs: ["requirement_spec", "code_manifest", "test_report", "bug_reports", "review_report", "acceptance_gate"]
+      inputs: ["requirement_spec", "code_manifest", "test_report", "bug_reports", "review_report", "acceptance_gate", "baseline", "baseline_regression", "change_set"]
       outputs: ["fix_summary", "fix_test_report", "code_manifest"]
       transitions: { pass: test, fail: test }
 
@@ -81,7 +81,7 @@ flow:
       role: reviewer
       kind: gate
       iterable: true
-      inputs: ["requirement_spec", "solution_design", "code_manifest", "review_report", "test_report", "bug_reports", "ui_evidence"]
+      inputs: ["requirement_spec", "solution_design", "code_manifest", "review_report", "test_report", "bug_reports", "ui_evidence", "baseline", "baseline_regression"]
       outputs: ["acceptance_opinion", "acceptance_gate"]
       gate:
         criteria:
@@ -132,6 +132,6 @@ flow:
       role: reporter
       kind: task
       iterable: false
-      inputs: ["requirement_spec", "solution_design", "code_manifest", "review_report", "test_report", "bug_reports", "acceptance_gate"]
+      inputs: ["requirement_spec", "solution_design", "code_manifest", "review_report", "test_report", "bug_reports", "acceptance_gate", "baseline", "baseline_regression", "change_set"]
       outputs: ["acceptance_report", "evidence_index"]
       transitions: { pass: end, fail: end }

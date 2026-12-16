@@ -1,4 +1,4 @@
-"""框架托管的外部服务生命周期（``full_stack_spa`` 冻结套件专用）。
+"""框架托管的外部服务生命周期（``full_stack_ssr`` / ``full_stack_spa`` 冻结套件共用）。
 
 由框架安装进沙箱（``.mas_verify/mas_testkit.py``），供冻结测试文件 ``import`` 使用。
 测试文件本身只发 HTTP 请求，进程管理全部在这里，理由是历史上两类**必然阻断**都出在
@@ -33,6 +33,9 @@ from typing import Any, Dict, List, Optional, Sequence
 __all__ = ["PORT_MARKER", "Service", "ServiceError", "Response", "start_service"]
 
 PORT_MARKER = "MAS_UI_PORT="
+#: 兼容真实框架的常见启动日志（Uvicorn: "Uvicorn running on http://127.0.0.1:8000"）。
+#: 只认 loopback，避免从任意日志 URL 误取端口；主契约仍是 MAS_UI_PORT。
+_LOOPBACK_URL_RE = re.compile(r"http://(?:127\.0\.0\.1|localhost):(\d+)")
 DEFAULT_TIMEOUT = 90.0
 _READY_ENV = "MAS_SERVICE_CMD"
 _LOG_ENV = "MAS_SERVICE_LOG"
@@ -92,7 +95,17 @@ class Service:
         json_body: Any = None,
         headers: Optional[Dict[str, str]] = None,
         timeout: float = 10.0,
+        **extra: Any,
     ) -> Response:
+        # 兼容 requests 风格的关键字：生成出来的套件大量使用 `json=`/`body=`。
+        # 之前这里直接 TypeError，套件里的 try/except 链吞掉异常后**丢掉了请求体**，
+        # 60 条用例里 44 条因此登录失败，却被记成 44 个交付物缺陷（labslot-spa-04）。
+        if json_body is None and "json" in extra:
+            json_body = extra.pop("json")
+        if json_body is None and "body" in extra:
+            json_body = extra.pop("body")
+        if extra:
+            raise TypeError(f"Service.request() 收到未知参数: {sorted(extra)}")
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
         try:
             body = None
@@ -246,7 +259,9 @@ def _log_path() -> Path:
 
 
 def _await_ready(process: subprocess.Popen, log_path: Path, marker: str, timeout: float) -> int:
-    pattern = re.compile(re.escape(marker) + r"(\d+)")
+    patterns = [re.compile(re.escape(marker) + r"(\d+)")]
+    if marker == PORT_MARKER:
+        patterns.append(_LOOPBACK_URL_RE)
     deadline = time.time() + timeout
     offset = 0
     while time.time() < deadline:
@@ -254,12 +269,14 @@ def _await_ready(process: subprocess.Popen, log_path: Path, marker: str, timeout
             raise ServiceError(
                 f"被测服务提前退出（exit={process.returncode}）：{_tail(log_path)}")
         chunk, offset = _read_new(log_path, offset)
-        match = pattern.search(chunk)
-        if match:
-            return int(match.group(1))
+        for pattern in patterns:
+            match = pattern.search(chunk)
+            if match:
+                return int(match.group(1))
         time.sleep(0.05)
     raise ServiceError(
-        f"服务启动超时（{timeout:.0f}s 内未打印 {marker}<port>）：{_tail(log_path)}")
+        f"服务启动超时（{timeout:.0f}s 内未打印 {marker}<port>，"
+        f"也未输出 http://127.0.0.1:<port>/http://localhost:<port>）：{_tail(log_path)}")
 
 
 def _read_new(log_path: Path, offset: int) -> tuple:

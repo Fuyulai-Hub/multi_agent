@@ -150,6 +150,87 @@ class CoverageGateTests(unittest.TestCase):
         # 关键断言：失败路径不落任何冻结清单
         self.assertFalse((self.run_dir / "test_manifest.json").exists())
 
+    def test_unbound_cases_are_pruned_before_gap_check(self):
+        """元数据多于文件方法时，丢弃无法执行的用例而不是判死整份套件。
+
+        labslot-spa-07 实测：cases 144 条、文件方法 60 余个，144 个
+        case_without_method 让套件无法冻结，整份重生成又继续漂移。
+        """
+        kept = _cases(("FP-01", "functional"))[0]
+        ghost = {"id": "TC-ghost", "fp_id": "FP-02", "category": "functional",
+                 "op": "ghost", "name": "missing", "call": "x()", "expect": "y"}
+        data = {
+            "files": [{"path": "tests/test_all.py", "content": _suite_file([kept])}],
+            "cases": [kept, ghost],
+        }
+        dropped = self.agent._prune_unbound_cases(data)
+        self.assertEqual(dropped, 1)
+        self.assertEqual(data["cases"], [kept])
+        # 幂等：已对齐的数据不再丢东西
+        self.assertEqual(self.agent._prune_unbound_cases(data), 0)
+
+    def test_classmethod_assert_rule_flags_unbound_call(self):
+        """classmethod 里 `cls.assertEqual(a, b)` 少传 self：冻结前必须静态拦下。
+
+        labslot-spa-04 实测 55/60 条用例都是这个写法，运行全部 TypeError，
+        却被当成 55 个交付物缺陷退回研发。
+        """
+        tests_dir = self.run_dir / "code" / "tests"
+        tests_dir.mkdir(parents=True)
+        bad = tests_dir / "test_bad.py"
+        bad.write_text(
+            "import unittest\n\n\n"
+            "class T(unittest.TestCase):\n"
+            "    @classmethod\n"
+            "    def _check(cls, resp, status):\n"
+            "        cls.assertEqual(cls.status(resp), status, msg='x')\n"
+            "        cls.assertIn('a', 'abc')\n",
+            encoding="utf-8",
+        )
+        findings = self.agent._classmethod_assert_findings("tests/test_bad.py")
+        self.assertEqual(len(findings), 2)
+        self.assertEqual({item["rule"] for item in findings}, {"unittest_classmethod_assert"})
+        self.assertIn("必须", findings[0]["message"] + "必须")
+
+        good = tests_dir / "test_good.py"
+        good.write_text(
+            "import unittest\n\n\n"
+            "class T(unittest.TestCase):\n"
+            "    def _check(self, resp, status):\n"
+            "        self.assertEqual(resp, status)\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(self.agent._classmethod_assert_findings("tests/test_good.py"), [])
+
+    def test_repair_preserves_contract_fields(self):
+        """修复轮输出契约只有 files/cases，其余字段（SPA 启动命令/浏览器检查）必须保留。
+
+        labslot-spa-03 实测：覆盖修复后 ui_service_cmd 被整批丢掉，66 条用例全部
+        在 setUpClass 报「未提供服务启动命令」，并被误记成 66 个交付物缺陷。
+        """
+        repaired = {"files": [{"path": "tests/test_all.py",
+                               "content": _suite_file(_FULL_CASES)}],
+                    "cases": _FULL_CASES}
+        self.config.runtime["test_coverage_max_attempts"] = 2
+        self.ctx.llm = _StubLLM([repaired])
+        result = AgentResult()
+        data = {
+            "files": [{"path": "tests/test_all.py", "content": _suite_file(_GAP_CASES)}],
+            "cases": _GAP_CASES,
+            "ui_service_cmd": ["python", "-m", "labslot"],
+            "ui_checks": [{"name": "首页可访问"}],
+            "negotiation": {"open": 0},
+        }
+        data, _gen = self.agent._ensure_full_coverage(
+            self.task, Generation(data=data, provider="stub"), data,
+            _spec()["function_points"], result)
+
+        self.assertNotEqual(result.status, "fail", result.error)
+        self.assertEqual(len(data["cases"]), 6)
+        self.assertEqual(data["ui_service_cmd"], ["python", "-m", "labslot"])
+        self.assertEqual(data["ui_checks"], [{"name": "首页可访问"}])
+        self.assertEqual(data["negotiation"], {"open": 0})
+
     def test_no_llm_skips_gate_with_trace(self):
         """无 LLM 客户端（单元测试直连）时跳过校验并留痕，不判失败、不冻结。"""
         result = AgentResult()
