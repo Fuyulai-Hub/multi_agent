@@ -279,9 +279,16 @@ def validate_public_api(spec: Dict[str, Any]) -> List[str]:
             continue
         if kind == "class":
             methods = item.get("methods")
-            if not isinstance(methods, list) or not methods:
+            returns = item.get("returns")
+            # 纯数据载体类（OperationResult / PhishingReport 等只承载字段的返回值对象）
+            # 没有可调用方法：允许用 returns 字段清单代替 methods，缺一才判缺。
+            # 2026-12-17 真实运行 20261217-144438-dde7：Product 正确输出了 3 个数据类
+            # （kind=class + returns 字段、无 methods），旧校验一刀切拒收导致整轮 1 步失败。
+            has_methods = isinstance(methods, list) and bool(methods)
+            has_fields = isinstance(returns, list) and bool(returns)
+            if not has_methods and not has_fields:
                 errors.append(f"public_api_methods_missing:{key}")
-            else:
+            elif has_methods:
                 for method in methods:
                     if not isinstance(method, dict):
                         errors.append(f"public_api_method_not_object:{key}")
@@ -294,7 +301,9 @@ def validate_public_api(spec: Dict[str, Any]) -> List[str]:
                         errors.append(f"public_api_method_signature_missing:{key}.{name}")
                     if not str(method.get("returns") or method.get("purpose") or "").strip():
                         errors.append(f"public_api_method_semantics_missing:{key}.{name}")
-        if _needs_returns_field(signature):
+        if _needs_returns_field(signature) or (
+            kind == "class" and isinstance(item.get("returns"), list) and item.get("returns")
+        ):
             returns = item.get("returns")
             if not isinstance(returns, list) or not returns:
                 errors.append(f"public_api_returns_missing:{key}")

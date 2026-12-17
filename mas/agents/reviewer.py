@@ -283,6 +283,44 @@ class ReviewerAgent(BaseAgent):
             return []
         return [item.to_dict() for item in findings]
 
+    def perceive(self, task: NodeTask) -> Perception:
+        """审查节点感知：把 source=hidden 的未关闭缺陷从审查输入中剔除（docs/59）。
+
+        隐藏缺陷由验收门禁的隐藏套件复跑闭环（只能在那里闭环），但 review 在 acceptance
+        之前执行：若把 open 的隐藏缺陷摆进审查 Prompt，模型会以「隐藏缺陷未闭环」判
+        reject → 回退 implement → 重新 test → 再次 review，永远到不了能复跑隐藏套件的
+        门禁（真实运行 20261217-171001-8e78 实测）。审查只看交付源码/需求覆盖/可见测试
+        证据，隐藏缺陷留给门禁。
+        """
+        perception = super().perceive(task)
+        if task.node_id != "review":
+            return perception
+        bugs = perception.found.get("bug_reports")
+        if not isinstance(bugs, dict):
+            return perception
+        items = [item for item in (bugs.get("items") or []) if isinstance(item, dict)]
+        hidden_open = [
+            item for item in items
+            if str(item.get("source") or "") == "hidden"
+            and str(item.get("status") or "") == "open"
+        ]
+        if not hidden_open:
+            return perception
+        hidden_ids = {id(item) for item in hidden_open}
+        filtered = dict(bugs)
+        filtered["items"] = [item for item in items if id(item) not in hidden_ids]
+        filtered["open"] = max(0, int(bugs.get("open") or 0) - len(hidden_open))
+        filtered["hidden_open_deferred_to_gate"] = len(hidden_open)
+        perception.found["bug_reports"] = filtered
+        try:
+            max_chars = int(self.ctx.config.runtime.get("prompt_artifact_max_chars", 30000))
+            perception.artifacts_brief = self.ctx.blackboard.brief(
+                sorted(perception.found.keys()), max_chars_per_item=max_chars,
+                data=dict(perception.found))
+        except Exception:  # noqa: BLE001 - 重建 brief 失败不拖垮审查
+            pass
+        return perception
+
     def build_context(self, task: NodeTask, perception: Perception) -> Dict[str, Any]:
         manifest = perception.found.get("code_manifest") or {}
         if task.node_id == "review":
@@ -396,6 +434,11 @@ class ReviewerAgent(BaseAgent):
         sections = [
             "## 静态分析证据（框架对沙箱真实文件执行的 AST 分析，确定性结果）",
             json.dumps(evidence, ensure_ascii=False, indent=1)[:12000],
+            "## 隐藏用例缺陷口径（框架确定）\n"
+            "若 bug_reports 中出现 source=hidden 的未关闭缺陷，它们来自验收门禁的隐藏套件"
+            "（run 工作区之外），只能由验收门禁在隐藏套件复跑通过后闭环；它们不是本次代码"
+            "审查的阻塞项，也不得作为 review 驳回理由（否则 review 先于门禁拒绝，隐藏证据"
+            "永远无法复跑）。审查只依据交付源码确定性发现、需求覆盖与可见冻结测试证据。",
         ]
         sources: List[str] = []
         budget = 40000

@@ -513,6 +513,9 @@ class DeveloperAgent(BaseAgent):
                 continue
             if path.endswith(".pyc") or path.endswith(".pyo"):
                 continue
+            # 运行期日志（如测试写入的 *_audit.log）不是交付物（docs/59 P1-9）。
+            if path.lower().endswith(".log"):
+                continue
             result.append(path)
         return sorted(result)
 
@@ -812,6 +815,67 @@ class DeveloperAgent(BaseAgent):
                 })
         return findings
 
+    _FRAMEWORK_TARGET_RE = re.compile(
+        r"^(?:unittest\.(?:TestCase|TestSuite|TestLoader|TextTestRunner)(?:\.\w+)?"
+        r"|TestCase(?:\.\w+)?|pytest\.\w+(?:\.\w+)*)$"
+    )
+
+    def _framework_patch_findings(self, files: List[str]) -> List[Dict[str, Any]]:
+        """禁止交付代码 monkey-patch 测试框架（docs/59 P0-3）。
+
+        optimize#3 实测：测试套件自身缺陷（`self._assert_error` 调不到模块级函数）冻结后，
+        模型在 `secure_mail/__init__.py` 导入时替换 `unittest.TestCase.run`，给每个用例
+        临时绑定 `_assert_error` —— 不改测试文件却改写了测试运行机制，让 8 条假缺陷
+        消失。测试基础设施不是交付物：见则判自检失败并回滚本轮改动。
+        """
+        sandbox = getattr(self.ctx, "sandbox", None)
+        if sandbox is None:
+            return []
+        findings: List[Dict[str, Any]] = []
+        seen: set = set()
+
+        for name in files or []:
+            try:
+                tree = ast.parse(sandbox.read_file(name))
+            except Exception:  # noqa: BLE001 - 读不到/解析失败不在这里报
+                continue
+
+            def _record(node: Any, target_text: str, file_name: str = str(name)) -> None:
+                line = int(getattr(node, "lineno", 0))
+                key = (file_name, line, target_text)
+                if key in seen:
+                    return
+                seen.add(key)
+                findings.append({
+                    "rule": "test_framework_monkeypatched", "file": file_name,
+                    "line": line, "symbol": target_text,
+                    "message": (
+                        f"检测到对测试框架的 monkey-patch `{target_text}`（{file_name}:{line}）："
+                        "交付代码不得替换 unittest/pytest 的运行机制（测试基础设施不属于"
+                        "交付物；测试套件缺陷应由 tester 重新生成/修复，实现缺陷应改实现），"
+                        "请撤回该补丁"),
+                })
+
+            for node in ast.walk(tree):
+                targets: List[ast.AST] = []
+                if isinstance(node, ast.Assign):
+                    targets = list(node.targets)
+                elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+                    targets = [node.target]
+                elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                      and node.func.id == "setattr" and len(node.args) >= 3):
+                    target_text = ast.unparse(node.args[0]) if hasattr(ast, "unparse") else ""
+                    if self._FRAMEWORK_TARGET_RE.match(target_text or ""):
+                        _record(node, f"setattr({target_text}, ...)")
+                    continue
+                for target in targets:
+                    if not isinstance(target, ast.Attribute):
+                        continue
+                    target_text = ast.unparse(target) if hasattr(ast, "unparse") else ""
+                    if self._FRAMEWORK_TARGET_RE.match(target_text or ""):
+                        _record(node, target_text)
+        return findings
+
     def _patch_layer_findings(self, perception: Perception, package: str) -> List[Dict[str, Any]]:
         """静态检出「补丁层重复实现/覆盖契约公开符号」。
 
@@ -947,12 +1011,21 @@ class DeveloperAgent(BaseAgent):
         }
         # 契约形状与补丁层核对（框架进程内 AST 静态检查，不执行交付代码）。
         # 只在导入自检已通过时追加判定：导入都失败时根因在那边，不必叠加噪音。
-        if perception is not None and outcome["ok"]:
-            contract_findings = self._contract_shape_findings(perception, package_name)
-            patch_findings = self._patch_layer_findings(perception, package_name)
-            findings = contract_findings + patch_findings
-            outcome["contract_findings"] = findings
+        if outcome["ok"]:
+            findings: List[Dict[str, Any]] = []
+            if perception is not None:
+                findings.extend(self._contract_shape_findings(perception, package_name))
+                findings.extend(self._patch_layer_findings(perception, package_name))
+            # 禁止交付代码 monkey-patch 测试框架（docs/59 P0-3）：不依赖契约/感知也检查。
+            # 扫描范围取「本轮写入文件 ∪ 沙箱内全部交付 .py」，避免只改别处时漏掉存量补丁。
+            scan_py = list(dict.fromkeys(
+                list(deliverable_py) + [
+                    name for name in self._all_deliverable_files()
+                    if str(name).endswith(".py") and not self._is_test_file(name)
+                ]))
+            findings.extend(self._framework_patch_findings(scan_py))
             if findings:
+                outcome["contract_findings"] = findings
                 outcome["ok"] = False
                 outcome["stderr_tail"] = (
                     (outcome.get("stderr_tail") or "")
@@ -1231,9 +1304,17 @@ class DeveloperAgent(BaseAgent):
         data = generation.data or {}
         files = data.get("files") or []
         session = self._edit_session()
+        open_bugs = context.get("open_bugs") or []
+        test_report = perception.found.get("test_report") or {}
+        # 没有任何缺陷单/测试报告可修时（docs/59 P0-2：test 生成失败回退 optimize#1，
+        # 0 缺陷仍改了 storage.py 111 行）：忽略模型改动，不碰任何交付代码。
+        no_work = (not open_bugs and not test_report
+                   and not isinstance(perception.found.get("bug_reports"), dict))
+        if no_work:
+            files = []
         # 增量编辑通道下「files 为空」是合法的：改动已由 edit_file 落盘。此时判空会把
         # 一个成功的编辑轮整轮判 fail（"修复未产出任何文件"）。两条通道都没有产出才失败。
-        if not files and not (session is not None and session.touched):
+        if not files and not (session is not None and session.touched) and not no_work:
             result.status, result.error = "fail", "修复未产出任何文件"
             result.summary = result.error
             return
@@ -1269,8 +1350,6 @@ class DeveloperAgent(BaseAgent):
             )
         change_set = self._publish_change_set(task, result)
 
-        open_bugs = context.get("open_bugs") or []
-        test_report = perception.found.get("test_report") or {}
         test_file = test_report.get("test_file", "")
         try:
             frozen_suite = TestVerifier(
@@ -1382,7 +1461,7 @@ class DeveloperAgent(BaseAgent):
         # 上一轮就失败的用例本轮仍失败是正常进度，上一轮通过、本轮失败的才是回归。
         # 出现回归就回滚本轮改动，绝不让「修好 1 条、弄坏 25 条」的代码流到测试节点。
         full_regression: Dict[str, Any] = {}
-        if self_check.get("ok") and not rolled_back and frozen_suite is not None:
+        if self_check.get("ok") and not rolled_back and frozen_suite is not None and not no_work:
             # full_stack 形态必须带上服务启动命令，否则套件起不了服务、全量失败会被
             # 误判成「本轮改坏」而回滚——命令取自上一轮 test_report（与 tester 同源）。
             service_cmd = [str(part) for part in
@@ -1469,6 +1548,7 @@ class DeveloperAgent(BaseAgent):
             "items": fix_items,
             "self_check": self_check,
             "fix_targets": data.get("fix_targets", []),
+            "full_regression": full_regression,
         }
         deferred = [item for item in fix_items if item["regression_ok"] is None]
         verified = [item for item in fix_items if item["regression_ok"] is not None]
@@ -1487,10 +1567,16 @@ class DeveloperAgent(BaseAgent):
             ],
             "all_pass": all_ok,
             "deferred": len(deferred),
+            # 全量冻结套件回归结果留痕（docs/59 P1-8）：此前 full_regression 只在局部变量里
+            # 用于回滚判断，从不落产物——报告/下一轮 Prompt 看不到「修完后还剩哪些失败」。
+            "full_regression": full_regression,
             "conclusion": (
-                ("定向回归全部通过"
-                 + (f"；{len(deferred)} 个隐藏用例缺陷待验收门禁复跑确认。" if deferred else "，等待测试 Agent 复测确认。"))
-                if all_ok else "存在回归未通过的缺陷，需继续修复。"),
+                "没有未关闭缺陷单/测试报告：未修改任何交付代码，无需回归。"
+                if no_work else
+                (("定向回归全部通过"
+                  + (f"；{len(deferred)} 个隐藏用例缺陷待验收门禁复跑确认。" if deferred else "，等待测试 Agent 复测确认。"))
+                 if all_ok else "存在回归未通过的缺陷，需继续修复。")
+            ),
         }
         self.publish("code_manifest", manifest, task, summary=f"修复后 {len(written)} 个文件，{manifest['loc']} 行")
         self.publish("fix_summary", fix_summary, task, summary=f"修复 {len(fix_items)} 个缺陷")
@@ -1517,6 +1603,7 @@ class DeveloperAgent(BaseAgent):
             + (f"，{len(deferred)} 个隐藏缺陷待门禁复跑" if deferred else "")
             + f"），{self._self_check_label(self_check)}；已产出回归自测报告"
             + ("；本轮改动未通过自检并已回滚到改动前" if rolled_back else "")
+            + ("；无缺陷单/测试报告，未修改交付代码" if no_work else "")
             + edit_note
         )
         result.events = ["bug_fixed"]
@@ -1535,7 +1622,11 @@ class DeveloperAgent(BaseAgent):
             node=type("N", (), {"id": "consultation", "title": "需求歧义澄清", "role": "developer", "kind": "task"})(),
             task_kind="consultation",
             iteration=0,
-            directive=f"请回答测试 Agent 的澄清请求（涉及 {fp_id or '需求整体'}）",
+            directive=(
+                f"请只回答测试 Agent 的这一个澄清请求（涉及 {fp_id or '需求整体'}）："
+                "结论先行，只写本题答案（answer 控制在 400 字内），不要复述此前已答过的其他问题；"
+                "impact 只写对实现与测试的具体影响。"
+            ),
             artifacts_brief="",
             bus_digest=self.ctx.bus.digest(self.role_id),
             perception=["requirement_spec"],

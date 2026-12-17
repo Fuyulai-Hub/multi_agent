@@ -17,7 +17,7 @@ import json
 import os
 import secrets
 import threading
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -893,7 +893,11 @@ class Leader:
             "duration_s": duration_s,
             "injected_experiences": ctx.run_state["injected_total"],
             "skills_injected": ctx.run_state.get("skills_total", 0),
-            "experience_learned": learned_end,
+            # 口径修正（docs/59 P1）：learned_end 只含运行末次提炼；运行中每步的 L1
+            # 增量提炼（experience_learned 事件）此前不计入，指标恒显示 0。
+            "experience_learned": sum(
+                1 for event in events.events if event.type == "experience_learned"
+            ),
             "promoted": len(promoted),
             "canceled": canceled,     # 手动终止的运行只写 run_summary，不落知识库指标
         }
@@ -936,9 +940,8 @@ class Leader:
             forced_fail=forced_fail,
             canceled=canceled,
         )
-        (run_dir / "run_summary.json").write_text(
-            json.dumps(summary.to_dict(), ensure_ascii=False, indent=2, default=str), encoding="utf-8"
-        )
+        # run_summary.json 的落盘移到 timeline 之后（见下方）：此前先写 summary 再写
+        # timeline，导致 persisted 的 timeline_path 永远是空串（docs/59 P1）。
         # 正常/取消/失败收尾后把检查点标记为 completed：worker 只恢复 status=running 的运行，
         # 不会把「已给出结论」的运行再跑一遍。保留文件供排查，不做删除。
         try:
@@ -963,6 +966,9 @@ class Leader:
         timeline_path = run_dir / "timeline.md"
         timeline_path.write_text("\n".join(timeline_md), encoding="utf-8")
         summary.timeline_path = str(timeline_path)
+        (run_dir / "run_summary.json").write_text(
+            json.dumps(summary.to_dict(), ensure_ascii=False, indent=2, default=str), encoding="utf-8"
+        )
 
         events.emit(
             "run_finished", payload={
@@ -2216,18 +2222,27 @@ class Leader:
         max_attempts = max(1, int(getattr(node.retry, "max_attempts", 1) or 1))
         attempts = 1
         while result.status != "pass" and attempts < max_attempts:
+            previous_error = (result.error or result.summary or "未知错误")[:1200]
             attempts += 1
             ctx.events.emit(
                 "node_retry", agent=node.role, node=node.id, iteration=task.iteration,
                 severity="warning",
                 payload={
                     "attempt": attempts, "max_attempts": max_attempts,
-                    "reason": (result.error or result.summary)[:200],
+                    "reason": previous_error[:200],
                 },
             )
+            # 重试必须把上一轮被拒的原因带回给模型（docs/59 P0-1）：此前重试只是原样
+            # 重发同一 Prompt，输出若因契约字段缺漏被拒，模型并不知道错在哪。
+            retry_task = replace(
+                task,
+                directive=((task.directive + "\n\n") if task.directive else "")
+                + f"上一轮输出未通过校验（第 {attempts - 1} 次尝试，被拒原因）：\n{previous_error}\n"
+                "请针对以上错误修正输出，仍按原交付契约只输出一个 JSON 对象。",
+            )
             start_seq = self._event_count(ctx)
-            result = agents[node.role].act(task)
-            result = self._enforce_declared_outputs(ctx, node, task, result, start_seq)
+            result = agents[node.role].act(retry_task)
+            result = self._enforce_declared_outputs(ctx, node, retry_task, result, start_seq)
         return result, result.status
 
     @staticmethod
@@ -2509,6 +2524,18 @@ class Leader:
             failed = gate.get("failed_criteria") or []
             if failed:
                 base += "；验收未通过项：" + "、".join(str(item.get("id")) for item in failed)
+        if node_id == "report":
+            # 协商事实（docs/59 P1）：报告节点此前把方案里的歧义清单误写成「全部闭环」，
+            # 实际协商受 max_rounds 限制仍可能有 over_cap。把确定性计数写进指令，报告
+            # 只能按该事实陈述，禁止声称全部闭环。
+            test_report = ctx.blackboard.get("test_report") or {}
+            negotiation = test_report.get("negotiation") or {}
+            if isinstance(negotiation, dict) and negotiation:
+                base += (
+                    "；歧义协商事实：closed={}/{}，open={}，over_cap={}（只按该事实陈述，"
+                    "禁止声称全部歧义均已闭环；over_cap 问题仍未闭环）"
+                ).format(negotiation.get("closed", 0), negotiation.get("total", 0),
+                         negotiation.get("open", 0), negotiation.get("over_cap", 0))
         return base
 
     def _is_rollback(self, source: str, target: str, iterations: Dict[str, int],
@@ -2573,18 +2600,69 @@ class Leader:
         """该事件之后是否出现了解冻记录（verifier 与 tester 共用同一个 events 流）。"""
         return any(str(item.type) == self._SUITE_REOPENED_EVENT for item in events[index + 1:])
 
+    def _collect_forced_hidden_evidence(self, ctx: AgentContext, iteration: int) -> Dict[str, Any]:
+        """回退耗尽强制收尾前独立执行一次隐藏套件，留下独立证据（docs/59 P0-4）。
+
+        失败路径此前直接写 forced gate 跳 report：review/acceptance/隐藏用例全部 0 执行，
+        只依据冻结契约生成的隐藏用例在验收前一次都没跑过。这里不改变裁决（forced fail
+        仍然不通过），只把隐藏套件的真实执行结果写入 hidden_test_report 与
+        acceptance_gate.hidden_evidence，供验收报告引用。
+        """
+        try:
+            snapshot = ctx.blackboard.snapshot()
+            hidden = self._verify_hidden_suite(ctx, snapshot, iteration=iteration)
+        except Exception as exc:  # noqa: BLE001 - 证据采集失败不得拖垮收尾
+            return {"executed": False, "passed": False,
+                    "reasons": [f"hidden_evidence_error:{type(exc).__name__}: {exc}"][:3]}
+        report = hidden.get("report") if isinstance(hidden, dict) else None
+        if isinstance(report, dict):
+            try:
+                ctx.blackboard.publish(
+                    "hidden_test_report", report, producer="leader", node="acceptance",
+                    iteration=iteration,
+                    summary=str(report.get("summary_text") or "隐藏用例执行报告（强制收尾前独立执行）"),
+                )
+            except Exception:  # noqa: BLE001 - 发布失败只影响证据留痕
+                pass
+        summary = hidden.get("summary") or {}
+        evidence = {
+            "executed": True,
+            "passed": bool(hidden.get("passed")),
+            "reasons": list(hidden.get("reasons") or [])[:10],
+            "summary": {
+                "total": int(summary.get("total") or 0),
+                "passed": int(summary.get("passed") or 0),
+                "failed": int(summary.get("failed") or 0),
+            },
+            "manifest_digest": str(hidden.get("manifest_digest") or ""),
+        }
+        try:
+            ctx.events.emit(
+                "hidden_suite_executed_before_forced_fail", agent="leader", node="acceptance",
+                iteration=iteration, severity="info" if evidence["passed"] else "warning",
+                payload=evidence,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        return evidence
+
     def _publish_forced_gate(self, blackboard: Blackboard, criteria_id: str, reason: str,
-                             iteration: int, run_id: str = "") -> None:
+                             iteration: int, run_id: str = "",
+                             hidden_evidence: Optional[Dict[str, Any]] = None) -> None:
         """发布「非交付物缺陷」导致的强制不通过门禁产物（回退耗尽 / 环境通道缺口共用同一结构）。"""
+        gate: Dict[str, Any] = {
+            "node": "acceptance", "run_id": str(run_id),
+            "profile": str(getattr(self.config, "profile", "") or "base"),
+            "gate_config_hash": self._gate_config_hash("acceptance"),
+            "passed": False, "forced": True, "criteria": [],
+            "failed_criteria": [{"id": criteria_id, "reason": reason}],
+            "signoff": {"verdict": "reject", "opinion": f"{criteria_id}，验收不通过"},
+            "evaluated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        }
+        if hidden_evidence is not None:
+            gate["hidden_evidence"] = hidden_evidence
         blackboard.publish(
-            "acceptance_gate",
-            {"node": "acceptance", "run_id": str(run_id),
-             "profile": str(getattr(self.config, "profile", "") or "base"),
-             "gate_config_hash": self._gate_config_hash("acceptance"),
-             "passed": False, "forced": True, "criteria": [],
-             "failed_criteria": [{"id": criteria_id, "reason": reason}],
-             "signoff": {"verdict": "reject", "opinion": f"{criteria_id}，验收不通过"},
-             "evaluated_at": datetime.now().astimezone().isoformat(timespec="seconds")},
+            "acceptance_gate", gate,
             producer="leader", node="acceptance", iteration=iteration,
             summary=f"{criteria_id}，判定不通过",
         )

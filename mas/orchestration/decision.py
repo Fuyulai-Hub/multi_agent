@@ -103,8 +103,18 @@ def decide(
             },
         )
         if str(collaboration.escalation.get("on_exhausted", "fail_run_and_report")) == "fail_run_and_report":
+            # 强制收尾前独立执行一次隐藏套件并留证（docs/59 P0-4）：此前失败路径直接
+            # forced gate 跳 report，review/acceptance/隐藏用例全部 0 执行。
+            hidden_evidence = None
+            collector = getattr(leader, "_collect_forced_hidden_evidence", None)
+            if callable(collector):
+                try:
+                    hidden_evidence = collector(ctx, iteration)
+                except Exception:  # noqa: BLE001 - 证据采集失败不得阻断收尾
+                    hidden_evidence = None
             leader._publish_forced_gate(ctx.blackboard, "回退次数耗尽", pending_reason,
-                                       iteration, run_id=ctx.run_id)
+                                       iteration, run_id=ctx.run_id,
+                                       hidden_evidence=hidden_evidence)
             target = "report"
         else:
             target = "halt"

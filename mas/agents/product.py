@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import time
 from contextlib import nullcontext
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from ..contract import (
@@ -12,6 +13,7 @@ from ..contract import (
     ContractError,
     extract_clauses,
     freeze_contract,
+    load_frozen_contract,
     validate_contract,
 )
 from ..hidden import HiddenSuiteError, build_generation_prompt, create_hidden_suite
@@ -173,6 +175,27 @@ class ProductAgent(BaseAgent):
         result: AgentResult,
     ) -> None:
         spec = generation.data or {}
+        # intake 重试复用已冻结契约（docs/59 P0-1b）：上一轮在隐藏套件生成阶段失败后，
+        # Leader 会原地重试 intake（把失败原因带回 Prompt）。重试时模型会重新生成一份
+        # 规格，但契约已签名冻结且不可变（freeze_contract 会拒绝不同内容）。此时以冻结
+        # 契约里的 spec 为准、忽略本次新生成的规格，继续隐藏套件生成——否则整轮会在
+        # 「需求契约已冻结且内容不同：拒绝覆盖」上再次失败。
+        _contract_path = Path(self.ctx.run_dir) / CONTRACT_RELATIVE
+        if _contract_path.exists():
+            try:
+                _frozen = load_frozen_contract(_contract_path, config=self.ctx.config)
+            except ContractError:
+                _frozen = None
+            if isinstance(_frozen, dict) and isinstance(_frozen.get("spec"), dict):
+                spec = _frozen["spec"]
+                generation.data = spec
+                self.ctx.events.emit(
+                    "requirement_contract_reused_on_retry", agent=self.role_id,
+                    node=task.node_id, iteration=task.iteration,
+                    payload={"contract_hash": str(_frozen.get("contract_hash") or ""),
+                             "note": "intake 重试：复用已冻结的 requirement_spec（契约内容不可变），"
+                                     "忽略本次重新生成的规格，继续生成隐藏套件"},
+                )
         function_points = spec.get("function_points") or []
         if not function_points:
             result.status = "fail"
@@ -596,6 +619,11 @@ class ProductAgent(BaseAgent):
          "def test_xxx(self)；pytest 风格的模块级 test_ 函数不会被框架枚举"),
         ("hidden_file_syntax_error",
          "files 里每份 content 都必须是可被 Python 解析的完整源码（不要转义/折行/省略）"),
+        ("hidden_file_empty",
+         "每个 path 只能输出一次且 content 必须是完整非空源码；不要重复列出同一路径"
+         "（尤其不要附带一个 content 为空的副本）"),
+        ("hidden_file_duplicate_path",
+         "同一 path 只能出现一次；重复条目请合并为一份完整源码，不要输出两份不同内容"),
         ("hidden_case_method_missing",
          "cases 声明的每个用例都必须在 TestCase 类里有同名方法 test_{category}_{op}_{name}，一一对应"),
         ("hidden_method_without_case",
@@ -604,6 +632,9 @@ class ProductAgent(BaseAgent):
          "同一 (category, op, name) 只能用一次；不同功能点的相似场景给 name 加区分后缀（如 _fp06/_fp10）"),
         ("hidden_case_unknown_fp", "fp_id 只能引用契约 function_points 里真实存在的 id"),
         ("hidden_case_missing", "cases 必须逐个覆盖契约的全部功能点（fp_id 逐个核对）"),
+        ("hidden_cases_missing",
+         "输出 JSON 必须同时包含 files 与 cases 两个顶层字段（cases 非空且逐个覆盖契约功能点，"
+         "每个 FP 至少一条 functional 用例）；不要只输出 files"),
         ("hidden_functional_case_missing", "每个功能点都必须有 functional 用例（不限 FP 类别，验收门禁按 functional 覆盖率 100% 核对）"),
         ("hidden_case_invalid_category", "category 只能是 functional / exception / boundary"),
         ("hidden_case_name_not_ascii", "op 与 name 只含 ASCII 字母、数字、下划线"),

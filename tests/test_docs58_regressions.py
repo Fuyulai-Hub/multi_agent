@@ -213,6 +213,23 @@ class PublicApiContractTests(unittest.TestCase):
                        signature="Limiter(max: int) -> Limiter")]})
         self.assertIn("public_api_methods_missing:pkg.Limiter", errors)
 
+    def test_data_class_with_returns_fields_is_accepted(self):
+        """纯数据载体类（无方法、有 returns 字段清单）不应被拒收（真实运行 dde7）。"""
+        errors = validate_public_api({"public_api": [
+            self._item(symbol="OperationResult", kind="class",
+                       signature="OperationResult(success: bool, code: str = 'OK')",
+                       returns=[{"name": "success", "type": "bool"},
+                                {"name": "code", "type": "str"}])]})
+        self.assertEqual(errors, [])
+
+    def test_data_class_returns_fields_still_validated(self):
+        errors = validate_public_api({"public_api": [
+            self._item(symbol="OperationResult", kind="class",
+                       signature="OperationResult(success: bool)",
+                       returns=[{"name": "1bad", "type": "bool"}, {"name": "no_type"}])]})
+        self.assertIn("public_api_return_field_name_invalid:pkg.OperationResult:1bad", errors)
+        self.assertIn("public_api_return_field_type_missing:pkg.OperationResult.no_type", errors)
+
     def test_class_methods_are_validated(self):
         errors = validate_public_api({"public_api": [
             self._item(symbol="Limiter", kind="class",
@@ -685,6 +702,7 @@ class NegotiationOverCapTests(unittest.TestCase):
     def test_over_cap_questions_are_preserved(self):
         agent, ctx, tmp, _sandbox = _agent(TesterAgent)
         try:
+            ctx.config.collaboration.negotiation["max_rounds"] = 6
             ctx.consult = lambda **kwargs: {"answer": "结论：按需求契约执行"}
             questions = [{"question": f"Q{i}", "fp_id": "FP-01"} for i in range(8)]
             task = NodeTask(node_id="test", title="业务测试", role="tester",

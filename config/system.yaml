@@ -279,7 +279,8 @@ runtime:
   # 就被冻结清单永久固定（复测忽略新生成），而验收门禁要求三类覆盖率 >= 1.0；
   # 20261024-233917-897d 实测首轮 10/9/7 of 12 被照单冻结后门禁永远失败。
   # 缺口时回灌缺口清单重生成，仍缺口则测试节点判失败（不冻结），走回退重新生成。
-  test_coverage_max_attempts: 2
+  # docs/59：首轮生成含 SyntaxError，1 次修复不够/方向错；3 = 首次 + 两次修复（含语法修复）。
+  test_coverage_max_attempts: 3
   # 上下文管理（docs/35）：对齐 Codex 的 truncation + compaction 分层机制。
   # 唯一生效点是 mas/llm.py 的请求组装；未启用或未超限时 fit 原样返回，请求体逐字节不变。
   # 分层：①truncate 单条 tool 结果头尾截断 → ②trim 从最老的「工具往返」整轮丢弃

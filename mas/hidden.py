@@ -129,6 +129,13 @@ def _normalize_files(raw: Any) -> Tuple[List[Dict[str, str]], List[str]]:
     files: List[Dict[str, str]] = []
     if not isinstance(raw, list) or not raw:
         return [], ["hidden_files_missing"]
+    # 同一路径重复条目合并（docs/59 P1-6）：真实运行 attempt2 模型在同路径
+    # `tests/test_hidden_contract_suite.py` 输出了两条 files（一条 29,731 字符完整源码、
+    # 一条 content 为空）→ 旧实现直接报 hidden_file_empty 拒收整次尝试、白烧一次生成。
+    # 规则：同路径只保留一份非空内容；仅空内容记 hidden_file_empty；两份不同的非空内容
+    # 记 hidden_file_duplicate_path（仍判错，避免静默丢掉其中一份）。
+    by_path: Dict[str, List[str]] = {}
+    order: List[str] = []
     for item in raw:
         if not isinstance(item, dict):
             errors.append("hidden_file_not_object")
@@ -141,10 +148,21 @@ def _normalize_files(raw: Any) -> Tuple[List[Dict[str, str]], List[str]]:
                 or relative.suffix != ".py"):
             errors.append(f"hidden_file_path_invalid:{path or 'empty'}")
             continue
-        if not content.strip():
-            errors.append(f"hidden_file_empty:{path}")
+        normalized = relative.as_posix()
+        if normalized not in by_path:
+            by_path[normalized] = []
+            order.append(normalized)
+        if content.strip():
+            by_path[normalized].append(content)
+    for normalized in order:
+        contents = list(dict.fromkeys(by_path.get(normalized) or []))
+        if not contents:
+            errors.append(f"hidden_file_empty:{normalized}")
             continue
-        files.append({"path": relative.as_posix(), "content": content})
+        if len(contents) > 1:
+            errors.append(f"hidden_file_duplicate_path:{normalized}")
+            continue
+        files.append({"path": normalized, "content": contents[0]})
     return files, errors
 
 
@@ -192,7 +210,9 @@ def _collect_test_methods(
 
 
 #: 近似方法名对齐的相似度下限（见 _reconcile_method_names 的注释）。
-_NAME_RECONCILE_SIMILARITY = 0.92
+_NAME_RECONCILE_SIMILARITY = 0.80
+#: 多个候选时，最佳候选须比第二名高出该幅度才允许对齐（避免歧义错配）。
+_NAME_RECONCILE_MARGIN = 0.05
 
 
 def _method_category(method: str) -> str:
@@ -201,6 +221,42 @@ def _method_category(method: str) -> str:
     if len(parts) < 3 or parts[0] != "test":
         return ""
     return parts[1] if parts[1] in _CATEGORIES else ""
+
+
+def _name_tokens(method: str) -> set:
+    """方法名去掉 test_/category_ 前缀后的词集合（复数归一化，用于近似对齐）。"""
+    parts = str(method or "").lower().split("_")
+    body = parts[2:] if len(parts) > 2 else parts
+    tokens: set = set()
+    for part in body:
+        if not part:
+            continue
+        if len(part) > 3 and part.endswith("s"):
+            part = part[:-1]
+        tokens.add(part)
+    return tokens
+
+
+def _reconcile_score(target: str, name: str) -> float:
+    """同类别近似方法名对齐打分（确定性）。
+
+    约束「共同 token >= 2」：允许词序换位/词形变体（forged_recall_owner ↔
+    recall_forged_owner、quick_operations ↔ quick_operation_calendar_task），
+    仍拒绝 add_result ↔ add_sum 这类只共享前缀、核心词不同的错名（共同 token 仅 1 个）。
+    一方 token 集合被另一方包含（如 security_phishing_detect ⊂
+    security_detect_phishing_phishing_normal）时给子集加成。
+    """
+    ratio = SequenceMatcher(None, target, name).ratio()
+    t_tokens, n_tokens = _name_tokens(target), _name_tokens(name)
+    common = t_tokens & n_tokens
+    if len(common) < 2:
+        return 0.0
+    union = t_tokens | n_tokens
+    jaccard = len(common) / len(union) if union else 0.0
+    score = max(ratio, jaccard)
+    if t_tokens <= n_tokens or n_tokens <= t_tokens:
+        score = max(score, 0.85)
+    return score
 
 
 def _reconcile_method_names(
@@ -213,7 +269,8 @@ def _reconcile_method_names(
     ``..._listing`` vs ``..._listing_success``、``..._present`` vs ``..._present_present``。
     校验器因此把整份套件判死，三次尝试共耗 52 分钟，全部是命名对齐问题而不是验证内容。
 
-    这里只处理**唯一候选**的情况：一方是另一方的前缀/后缀，或同类别下相似度 >= 0.92。
+    这里只处理**唯一候选**的情况：一方是另一方的前缀/后缀，或同类别下满足
+    ``_reconcile_score >= 0.80`` 且无歧义（唯一候选或显著领先第二名）。
     且只在源码里改 ``def`` 名一行，不动测试体与断言；找不到唯一候选时保持原错误，
     交给重生成。这样既不放宽依赖「方法名一一对应」的签名口径，也不允许模糊匹配
     掩盖真正缺失的用例。
@@ -229,21 +286,26 @@ def _reconcile_method_names(
             if target.startswith(name) or name.startswith(target)
         ]
         if len(candidates) != 1:
-            # 前缀/后缀对不上时，再允许「同一类别 + 高相似度 + 唯一候选」的近似名。
+            # 前缀/后缀对不上时，再允许「同一类别 + 高相似度 + 无歧义」的近似名。
             # labslot-spa-05 实测：内容全部生成正确，只剩一处中间词差异
             # （`..._no_plain_password` vs `..._no_plaintext_password`，相似度 0.95），
             # 三次尝试 15 分钟全部耗在这一次命名对齐上。
-            # 阈值取 0.92：接受 plain/plaintext（0.95），仍拒绝 add_result/add_sum（0.898）
-            # 这类语义不同的错名；跨类别一律不匹配。
+            # docs/59 实测：模型还会写词序换位/近义变体（recall_forged_owner vs
+            # forged_recall_owner、quick_operations vs quick_operation_calendar_task），
+            # 阈值 0.92 拒绝这些 → 3 次生成全败。改用 token 集合约束 + 0.80 阈值，
+            # 仍拒绝 add_result/add_sum（核心词不同、共同 token 仅 1 个）；跨类别一律不匹配。
             category = _method_category(target)
-            scored = [
-                (SequenceMatcher(None, target, name).ratio(), name)
-                for name in sorted(extras)
-                if category and _method_category(name) == category
-            ]
-            scored = [(score, name) for score, name in scored
-                      if score >= _NAME_RECONCILE_SIMILARITY]
-            if len(scored) != 1:
+            scored: List[tuple] = []
+            for name in sorted(extras):
+                if not category or _method_category(name) != category:
+                    continue
+                score = _reconcile_score(target, name)
+                if score >= _NAME_RECONCILE_SIMILARITY:
+                    scored.append((score, name))
+            scored.sort(key=lambda item: (-item[0], item[1]))
+            if not scored:
+                continue
+            if len(scored) > 1 and scored[0][0] - scored[1][0] < _NAME_RECONCILE_MARGIN:
                 continue
             candidates = [scored[0][1]]
         source = candidates[0]

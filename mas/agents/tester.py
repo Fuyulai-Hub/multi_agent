@@ -7,6 +7,7 @@ import hashlib
 import json
 import re
 import shutil
+import unittest
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -254,6 +255,19 @@ class TesterAgent(BaseAgent):
         return bundle
 
     # ---------------------------------------------------------------- 冻结短路
+    def _save_repair_prompt(self, filename: str, system: str, user: str) -> Optional[Path]:
+        """把修复轮的 Prompt 落盘（docs/59 P1-5：此前 path=None，失败现场不可复核）。"""
+        run_dir = getattr(self.ctx, "run_dir", None)
+        if run_dir is None:
+            return None
+        try:
+            path = Path(run_dir) / "prompts" / str(filename)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"<<<SYSTEM>>>\n{system}\n<<<USER>>>\n{user}", encoding="utf-8")
+            return path
+        except OSError:
+            return None
+
     def _verifier(self) -> TestVerifier:
         return TestVerifier(
             self.ctx.run_dir, self.ctx.sandbox.root, events=self.ctx.events,
@@ -1006,6 +1020,88 @@ class TesterAgent(BaseAgent):
             "expect": {"contains": "rendered"},
         }]
 
+    def _test_syntax_findings(self, test_file: str) -> List[Dict[str, Any]]:
+        """测试文件自身语法错误（docs/59 P0-2）：冻结前必须显式报出，不能吞成绑定缺口。
+
+        test#1 实测：生成文件第 217 行 `raw = ...; with self.assertRaises(...):` 是非法
+        Python；`_binding_gaps` 的 `except SyntaxError: continue` 让方法集合为空，把 66 条
+        用例误报成 `case_without_method`，修复提示完全指错方向。
+        """
+        path = Path(getattr(self.ctx.sandbox, "root", ".")) / str(test_file)
+        try:
+            source = path.read_text(encoding="utf-8")
+        except (OSError, ValueError):
+            return []
+        try:
+            ast.parse(source)
+        except SyntaxError as exc:
+            line = int(getattr(exc, "lineno", 0) or 0)
+            lines = source.splitlines()
+            snippet = lines[line - 1][:160] if 0 < line <= len(lines) else ""
+            return [{
+                "rule": "test_file_syntax_error", "severity": "major",
+                "file": str(test_file), "line": line,
+                "message": (
+                    f"测试文件第 {line} 行语法错误：{exc.msg}（{snippet}）。"
+                    "Python 不允许在分号后接 with/if/for/try 等复合语句，请拆成独立多行语句。"),
+            }]
+        return []
+
+    def _module_function_self_call_findings(self, test_file: str) -> List[Dict[str, Any]]:
+        """冻结前检出「把模块级辅助函数当 self 方法调用」的必错写法（docs/59 P0-3）。
+
+        test#2 实测：套件 17 处调用 `self._assert_error(...)`，但 `_assert_error(tc, result, code)`
+        是模块级函数 → 8 条用例以 AttributeError 失败，被计为交付缺陷；冻结后测试不可改，
+        研发只能在生产包里 monkey-patch 测试框架绕过。必须在冻结前由 tester 修好。
+        """
+        path = Path(getattr(self.ctx.sandbox, "root", ".")) / str(test_file)
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+        except (OSError, SyntaxError, ValueError):
+            return []
+        module_functions = {
+            node.name for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        if not module_functions:
+            return []
+        unittest_attrs = set(dir(unittest.TestCase))
+        findings: List[Dict[str, Any]] = []
+        seen: set = set()
+        for cls_node in [node for node in ast.walk(tree) if isinstance(node, ast.ClassDef)]:
+            defined_methods = {
+                node.name for node in cls_node.body
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            }
+            for func in [node for node in cls_node.body
+                         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]:
+                for call in [node for node in ast.walk(func) if isinstance(node, ast.Call)]:
+                    target = call.func
+                    if not (isinstance(target, ast.Attribute)
+                            and isinstance(target.value, ast.Name)
+                            and target.value.id in ("self", "cls")):
+                        continue
+                    name = target.attr
+                    if name not in module_functions:
+                        continue
+                    if name in defined_methods or name in unittest_attrs:
+                        continue
+                    key = (int(getattr(call, "lineno", 0)), name)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    findings.append({
+                        "rule": "unittest_self_call_module_function", "severity": "major",
+                        "file": str(test_file), "line": int(getattr(call, "lineno", 0)),
+                        "symbol": name,
+                        "message": (
+                            f"`{target.value.id}.{name}(...)` 调用的 `{name}` 是模块级函数"
+                            f"（定义为 `def {name}(tc, ...)`），不是类的方法："
+                            f"应改成模块级调用 `{name}(self, ...)`，或把 `{name}` 定义成类内方法；"
+                            "不要删减用例或断言。"),
+                    })
+        return findings
+
     def _preexec_diagnosis(self, test_file: str, shape: str = "") -> List[Dict[str, Any]]:
         """执行前对测试文件做 AST 体检，只挑"绕过/依赖沙箱命令白名单外的外部程序"这一类高危项。
 
@@ -1013,6 +1109,9 @@ class TesterAgent(BaseAgent):
         ``full_stack_*`` 额外检查「套件自己 spawn 服务」：该形态的服务只能由框架
         testkit 托管（docs/52），自建进程会重演裸名 npm / 管道写满两类必然阻断。
         """
+        syntax_findings = self._test_syntax_findings(test_file)
+        if syntax_findings:
+            return syntax_findings
         try:
             policies = dict(self.ctx.config.role("reviewer").policies)
             analysis = self.ctx.sandbox.analyze([test_file], policies)
@@ -1035,6 +1134,8 @@ class TesterAgent(BaseAgent):
             # 断言写法体检（任何形态都可能出现）：classmethod 里 cls.assertEqual 必抛
             # TypeError，属于套件自身缺陷，必须在冻结前修掉而不是记成交付物缺陷。
             findings.extend(self._classmethod_assert_findings(test_file))
+            # 把模块级辅助函数当 self 方法调用（docs/59 P0-3）同样属套件自身缺陷。
+            findings.extend(self._module_function_self_call_findings(test_file))
             # 契约一致性体检：可见套件此前完全没有「只能 import public_api 声明的符号」这一层
             # （隐藏套件有），自造接口名的用例被冻结成死档后永远无法通过。
             findings.extend(self._contract_usage_findings(test_file))
@@ -1043,7 +1144,8 @@ class TesterAgent(BaseAgent):
         allowed = ("sandbox_command_bypass", "sandbox_command_unresolved",
                    "windows_spawn_extension", "spawn_unread_pipe",
                    "suite_import_target_missing", "spa_service_self_managed",
-                   "unittest_classmethod_assert",
+                   "unittest_classmethod_assert", "unittest_self_call_module_function",
+                   "test_file_syntax_error",
                    "suite_import_module_not_in_public_api",
                    "suite_import_not_in_public_api")
         out: List[Dict[str, Any]] = []
@@ -1157,7 +1259,8 @@ class TesterAgent(BaseAgent):
     # leader 侧不再按「回退也改不掉」直接 forced fail（见 leader._REPAIRABLE_FAILURE_EVENTS）。
     _SUITE_DEFECT_RULES = ("windows_spawn_extension", "spawn_unread_pipe",
                            "suite_import_target_missing", "spa_service_self_managed",
-                           "unittest_classmethod_assert",
+                           "unittest_classmethod_assert", "unittest_self_call_module_function",
+                           "test_file_syntax_error",
                            "suite_import_module_not_in_public_api",
                            "suite_import_not_in_public_api")
     # 测试文件内联启动外部程序的发现规则（见 Sandbox._command_bypass_findings）
@@ -1599,6 +1702,7 @@ class TesterAgent(BaseAgent):
         连续复现即撞回退上限（实测两轮 90 方法仅绑定 83）。
         """
         defined: set = set()
+        syntax_gaps: List[str] = []
         for item in files or []:
             if not isinstance(item, dict):
                 continue
@@ -1607,10 +1711,17 @@ class TesterAgent(BaseAgent):
                 continue
             try:
                 tree = ast.parse(content)
-            except SyntaxError:
-                continue          # 冻结阶段的 AST 解析会给出精确到文件的报错
+            except SyntaxError as exc:
+                # 语法错误必须显式上报（docs/59 P0-2）：静默 continue 会让 defined 为空，
+                # 把所有 cases 误报成 case_without_method，修复提示完全指错方向。
+                line = int(getattr(exc, "lineno", 0) or 0)
+                syntax_gaps.append(f"test_file_syntax_error:{path}:{line}:{exc.msg}")
+                continue
             for _class_name, method_name in TestVerifier.iter_test_methods(tree):
                 defined.add(method_name)
+        if syntax_gaps:
+            # 语法错误时后续 1:1 绑定结论都不可信，只回灌语法错误让模型先修文件。
+            return syntax_gaps
         fp_set = {str(fp) for fp in (fp_ids or ()) if str(fp)}
         gaps: List[str] = []
         declared: set = set()
@@ -1809,12 +1920,23 @@ class TesterAgent(BaseAgent):
                "并在 negotiation 里提一个契约补充问题（不要删用例）。"
                if any(str(item.get("rule", "")).startswith("suite_import_") for item in blocking)
                else "")
+            + ("\n\n套件里把模块级辅助函数当成 `self.xxx(...)` / `cls.xxx(...)` 方法调用了："
+               "`def helper(tc, ...)` 这样的模块级函数必须写成 `helper(self, ...)`（或 `helper(cls, ...)`）；"
+               "只有类内定义的 `def` 才能用 `self.xxx(...)` 调用。不要删用例或放宽断言。"
+               if any(str(item.get("rule")) == "unittest_self_call_module_function" for item in blocking)
+               else "")
+            + ("\n\n测试文件存在语法错误（见上面的行号）：按行号修复；Python 不允许在分号后接 "
+               "with/if/for/try 等复合语句，必须拆成独立多行；保持全部方法与 cases 一一对应。"
+               if any(str(item.get("rule")) == "test_file_syntax_error" for item in blocking)
+               else "")
         )
         bundle = PromptBundle(
             role=self.role_id, node=task.node_id, task_kind="test_suite_repair",
             iteration=task.iteration, system=system, user=user,
             context={"task_kind": "test_suite_repair"},
-            token_estimate=(len(system) + len(user)) // 3, path=None,
+            token_estimate=(len(system) + len(user)) // 3,
+            path=self._save_repair_prompt(
+                f"{task.node_id}#{task.iteration}-tester-spawn-repair.md", system, user),
         )
         try:
             self._begin_live(task, task_kind="test_suite_repair")
@@ -1824,6 +1946,9 @@ class TesterAgent(BaseAgent):
             result.error = f"测试套件准入修复生成失败: {type(exc).__name__}: {exc}"
             result.summary = result.error
             return test_file, data, generation
+        self._trace_llm(task, bundle, repaired,
+                        error=str(getattr(repaired, "error", "") or ""),
+                        task_kind="test_suite_repair")
         if repaired.error or not isinstance(repaired.data, dict):
             result.status = "fail"
             result.error = "测试套件准入修复未返回可解析的 JSON: " + str(repaired.error or "")
@@ -1966,9 +2091,11 @@ class TesterAgent(BaseAgent):
                 + json.dumps(data.get("cases") or [], ensure_ascii=False, indent=1)
                 + "\n\n## 上一轮已生成的测试文件（作为补齐基础全量重写）\n"
                 + json.dumps(data.get("files") or [], ensure_ascii=False, indent=1)
-                + "\n\n## 缺口清单（两类：FP:类别 = 覆盖缺口，每个至少补一条用例；"
+                + "\n\n## 缺口清单（三类：FP:类别 = 覆盖缺口，每个至少补一条用例；"
                 "unbound_method:/case_without_method:/case_missing_fp:/case_unknown_fp:/case_bad_category: = 绑定缺口，"
-                "文件里的 test_* 方法与 cases 元数据必须一一对应——多余方法删除、缺元数据的补元数据、fp_id/category 修正）\n"
+                "文件里的 test_* 方法与 cases 元数据必须一一对应——多余方法删除、缺元数据的补元数据、fp_id/category 修正；"
+                "test_file_syntax_error:路径:行号:信息 = 测试文件有语法错误，必须先按行号修复——"
+                "分号后不能接 with/if/for/try 等复合语句，要拆成独立多行，修完后方法名仍须与 cases 一一对应）\n"
                 + "\n".join(f"- {item}" for item in gaps)
                 + "\n\n## 输出契约（必须只输出一个 JSON 对象）\n"
                 + json.dumps({
@@ -1991,7 +2118,10 @@ class TesterAgent(BaseAgent):
                 role=self.role_id, node=task.node_id, task_kind="test_suite_repair",
                 iteration=task.iteration, system=system, user=user,
                 context={"task_kind": "test_suite_repair"},
-                token_estimate=(len(system) + len(user)) // 3, path=None,
+                token_estimate=(len(system) + len(user)) // 3,
+                path=self._save_repair_prompt(
+                    f"{task.node_id}#{task.iteration}-tester-coverage-repair{attempt:02d}.md",
+                    system, user),
             )
             try:
                 self._begin_live(task, task_kind="test_suite_repair")
@@ -2001,6 +2131,11 @@ class TesterAgent(BaseAgent):
                 result.error = f"测试覆盖率修复生成失败: {type(exc).__name__}: {exc}"
                 result.summary = result.error
                 return data, generation
+            # 修复调用同样入 trace / token 统计（docs/59 P1-5：此前两次调用只进
+            # llm_live.jsonl，llm_traces 与 token 合计少 8 万+ tokens）。
+            self._trace_llm(task, bundle, generation,
+                            error=str(getattr(generation, "error", "") or ""),
+                            task_kind="test_suite_repair")
             if generation.error or not isinstance(generation.data, dict):
                 result.status = "fail"
                 result.error = "测试覆盖率修复未返回可解析的 JSON: " + str(generation.error or "")

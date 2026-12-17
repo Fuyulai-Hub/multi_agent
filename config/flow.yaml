@@ -19,7 +19,9 @@ flow:
       inputs: ["requirement_source", "env_probe", "baseline"]
       outputs: ["requirement_spec"]
       transitions: { pass: solution, fail: halt }
-      retry: { max_attempts: 1 }
+      # 需求契约/结构校验失败属「模型输出可自纠」：原地重试一次并把被拒原因带回指令
+      # （docs/59 P0-1：Run A 因 public_api 校验失败 1 步直接判死，无反馈重试）
+      retry: { max_attempts: 2 }
 
     # ---------- 2. 研发 Agent：技术方案设计（选型 + 方案评估 + 实现计划） ----------
     solution:

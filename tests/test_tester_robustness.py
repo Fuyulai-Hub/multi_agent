@@ -81,6 +81,7 @@ class NegotiationRobustnessTests(unittest.TestCase):
         """
         agent, ctx, tmp = _agent()
         try:
+            ctx.config.collaboration.negotiation["max_rounds"] = 6
             ctx.consult = lambda **kwargs: {"answer": "结论：按需求契约执行"}
             questions = [{"question": f"Q{i}", "fp_id": "FP-01"} for i in range(8)]
             task = NodeTask(node_id="test", title="业务测试", role="tester",
