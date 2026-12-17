@@ -44,8 +44,9 @@ flow:
       # 先测试后审查：审查要用「冻结测试真实通过」的证据核验功能点覆盖，
       # 否则 review 时只能看代码清单自报（docs/37 P0-2 的同类漏洞）。
       transitions: { pass: test, fail: test }
-      # 输出解析失败/导入自检失败时原地重试一次（docs/57：首轮失败带病推进到测试）
-      retry: { max_attempts: 2 }
+      # 输出解析失败/导入自检失败时原地重试（docs/57：首轮失败带病推进到测试；
+      # docs/60：多文件各自语法错误需一次修全，自检汇总全部 SYNTAX_ERRORS，给两次修复机会）
+      retry: { max_attempts: 3 }
 
     # ---------- 4. 测试 Agent：业务测试（功能/异常/边界） ----------
     test:
@@ -78,6 +79,9 @@ flow:
       inputs: ["requirement_spec", "code_manifest", "test_report", "bug_reports", "review_report", "acceptance_gate", "baseline", "baseline_regression", "change_set"]
       outputs: ["fix_summary", "fix_test_report", "code_manifest"]
       transitions: { pass: test, fail: test }
+      # 自检失败/全量回归回滚属于「代码不可交付」可自纠：原地重试一次并把错误带回指令
+      # （docs/60 实测 optimize#2 自检失败回滚后直接进测试，白耗一个 test 回退预算）
+      retry: { max_attempts: 2 }
 
     # ---------- 7. 验收门禁：证据式判定，不通过退回上一步优化 ----------
     acceptance:

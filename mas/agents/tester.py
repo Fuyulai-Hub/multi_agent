@@ -8,6 +8,7 @@ import json
 import re
 import shutil
 import unittest
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -17,6 +18,17 @@ from ..intent import SHAPE_STRICTNESS, probe_delivery_shape, resolve_delivery_sh
 from ..llm import Generation
 from ..prompts import PromptBundle
 from ..schemas import AgentResult, NodeTask, clip_symptom
+from ..testaudit import (
+    build_arbitration_prompt,
+    build_audit_prompt,
+    build_repair_prompt,
+    extract_test_methods,
+    merge_cases_by_method,
+    normalize_issues,
+    normalize_verdicts,
+    reconstruct_cases,
+    validate_revision,
+)
 from ..verifier import TestVerifier, VerificationError, code_tree_hash
 from ..verify.exec import execute_frozen_suite
 from .base import BaseAgent, Perception
@@ -497,6 +509,18 @@ class TesterAgent(BaseAgent):
                     task, test_file, data, generation, result, shape=shape)
                 if result.status == "fail":
                     return
+                # 0.7) 冻结前契约一致性审计（docs/60）：套件一旦冻结便不可修，而模型
+                # 生成的用例可能与本轮冻结契约语义矛盾（如 max_distance=1 期望不命中）
+                # 或机械错误（把 send_mail 结果当 session_token）。冻结前做一次聚焦审计，
+                # 只允许修订被判定与契约矛盾的用例，其余方法 AST 保持不变。
+                data, generation = self._audit_suite_against_contract(
+                    task, test_file, data, generation, result, fps, spec)
+                # 修复/审计可能替换了文件清单：按当前 data 重新计算权威测试文件集合
+                generated_tests = [
+                    (str(item["path"]), str(item["content"]))
+                    for item in (data.get("files") or [])
+                    if isinstance(item, dict) and str(item.get("path", "")).startswith("tests/")
+                ]
             if test_file:
                 try:
                     # brownfield：只把本轮生成的测试列为权威用例来源；仓库既有测试
@@ -509,7 +533,10 @@ class TesterAgent(BaseAgent):
                                    if baseline_now else None)
                     suite_manifest = verifier.freeze(
                         test_file, task.iteration, case_meta=data.get("cases") or [],
-                        suite_files=suite_files)
+                        suite_files=suite_files,
+                        metadata={"cases_full": [
+                            item for item in (data.get("cases") or [])
+                            if isinstance(item, dict)]})
                 except VerificationError as exc:
                     result.status, result.error = "fail", f"测试套件冻结失败: {exc}"
                     result.summary = result.error
@@ -605,99 +632,177 @@ class TesterAgent(BaseAgent):
                                  "app.py/serve.py/包 __main__.py：套件无法启动被测服务，"
                                  "全部用例都会以 ServiceError 失败（契约要求一条命令起整套服务）"},
             )
-        execution = execute_frozen_suite(
-            self.ctx.sandbox, self.ctx.run_dir, suite_manifest,
-            iteration=task.iteration, tag="tester", service_cmd=service_cmd,
-        )
-        exec_result = execution.exec
-        run_dir = self.ctx.run_dir / "test_runs" / f"iter{task.iteration:02d}"
-        run_dir.mkdir(parents=True, exist_ok=True)
-        (run_dir / "stdout.txt").write_text(exec_result.stdout, encoding="utf-8")
-        (run_dir / "stderr.txt").write_text(exec_result.stderr, encoding="utf-8")
-        parsed = execution.result
-        protocol_note = ""
-        if parsed is None:
-            # runner 没有产出逐用例记录：文件崩溃、解释器起不来或证据目录不可写。
-            # 不再从 stdout 兜底解析，缺少 runner 记录就是无证据。
-            protocol_note = ("框架执行器未产出逐用例记录（runner_result.json 缺失或不可解析）："
-                             "用例统计为 0，stdout 不再作为证据")
-            parsed = {"total": 0, "passed": 0, "failed": 0, "cases": [], "duration_ms": 0,
-                      "runner": {"name": "", "version": 0, "manifest_digest": ""}}
-            self.ctx.events.emit(
-                "test_protocol_violation", agent=self.role_id, node=task.node_id,
-                iteration=task.iteration, severity="error",
-                payload={"note": protocol_note,
-                         "runner_cmd": execution.cmd,
-                         "stdout_tail": exec_result.stdout.strip()[-300:],
-                         "stderr_tail": exec_result.stderr.strip()[-300:]},
+        audit_enabled = self._contract_audit_enabled()
+        arb_cfg = self._runtime_section("test_suite_arbitration")
+        max_amend_rounds = max(0, int(arb_cfg.get("max_rounds_per_node", 1) or 0))
+        if not audit_enabled:
+            max_amend_rounds = 0
+        run_dir_base = self.ctx.run_dir / "test_runs" / f"iter{task.iteration:02d}"
+        exec_rounds = 0
+        amend_rounds = 0
+        last_amendment: Optional[Dict[str, Any]] = None
+        final_exec_meta: Dict[str, Any] = {}
+        while True:
+            exec_rounds += 1
+            if exec_rounds > 1 and run_dir_base.exists():
+                archive = run_dir_base.with_name(
+                    run_dir_base.name + f"_pre_amend{exec_rounds - 1}")
+                try:
+                    if archive.exists():
+                        shutil.rmtree(archive, ignore_errors=True)
+                    shutil.move(str(run_dir_base), str(archive))
+                except OSError:
+                    pass
+            execution = execute_frozen_suite(
+                self.ctx.sandbox, self.ctx.run_dir, suite_manifest,
+                iteration=task.iteration, tag="tester", service_cmd=service_cmd,
             )
-        elif parsed.get("error"):
-            protocol_note = f"框架执行器报告错误：{parsed['error']}"
-            self.ctx.events.emit(
-                "test_protocol_violation", agent=self.role_id, node=task.node_id,
-                iteration=task.iteration, severity="error",
-                payload={"note": protocol_note,
-                         "unexpected_test_ids": parsed.get("unexpected_test_ids") or [],
-                         "stderr_tail": exec_result.stderr.strip()[-300:]},
+            exec_result = execution.exec
+            run_dir = run_dir_base
+            run_dir.mkdir(parents=True, exist_ok=True)
+            (run_dir / "stdout.txt").write_text(exec_result.stdout, encoding="utf-8")
+            (run_dir / "stderr.txt").write_text(exec_result.stderr, encoding="utf-8")
+            parsed = execution.result
+            protocol_note = ""
+            if parsed is None:
+                # runner 没有产出逐用例记录：文件崩溃、解释器起不来或证据目录不可写。
+                # 不再从 stdout 兜底解析，缺少 runner 记录就是无证据。
+                protocol_note = ("框架执行器未产出逐用例记录（runner_result.json 缺失或不可解析）："
+                                 "用例统计为 0，stdout 不再作为证据")
+                parsed = {"total": 0, "passed": 0, "failed": 0, "cases": [], "duration_ms": 0,
+                          "runner": {"name": "", "version": 0, "manifest_digest": ""}}
+                self.ctx.events.emit(
+                    "test_protocol_violation", agent=self.role_id, node=task.node_id,
+                    iteration=task.iteration, severity="error",
+                    payload={"note": protocol_note,
+                             "runner_cmd": execution.cmd,
+                             "stdout_tail": exec_result.stdout.strip()[-300:],
+                             "stderr_tail": exec_result.stderr.strip()[-300:]},
+                )
+            elif parsed.get("error"):
+                protocol_note = f"框架执行器报告错误：{parsed['error']}"
+                self.ctx.events.emit(
+                    "test_protocol_violation", agent=self.role_id, node=task.node_id,
+                    iteration=task.iteration, severity="error",
+                    payload={"note": protocol_note,
+                             "unexpected_test_ids": parsed.get("unexpected_test_ids") or [],
+                             "stderr_tail": exec_result.stderr.strip()[-300:]},
+                )
+            (run_dir / "result.json").write_text(
+                json.dumps(parsed, ensure_ascii=False, indent=2), encoding="utf-8"
             )
-        (run_dir / "result.json").write_text(
-            json.dumps(parsed, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-        self.evidence(
-            result, "execution", cmd=" ".join(exec_result.cmd), exit_code=exec_result.exit_code,
-            log=str((run_dir / "stdout.txt").relative_to(self.ctx.run_dir)).replace("\\", "/"),
-            runner=str(execution.result_path.relative_to(self.ctx.run_dir)).replace("\\", "/"),
-        )
-
-        # 4) 独立验证（docs/37 P0-2）：只用逐用例记录重算结果，并核对冻结 hash。
-        root_cause = self._root_cause(preexec_findings, parsed.get("cases", []))
-        # 4.1) 执行前体检的归因落事件：Leader 用事件类型判定「回退也改不掉」，一律记成
-        # test_environment_gap 会把「测试文件绕过白名单」误报为缺工具链
-        # （task12-foodlink-spa-03：npm 实际存在，报告却写「外部工具链缺失」并建议加白名单）。
-        if preexec_findings:
-            event_type = {
-                "environment_or_build": "test_environment_gap",
-                "test_suite_defect": "test_suite_defect",
-                "delivery_unverifiable": "test_delivery_unverifiable",
-            }.get(str(root_cause.get("category") or ""), "test_preexec_findings")
-            self.ctx.events.emit(
-                event_type, agent=self.role_id, node=task.node_id,
-                iteration=task.iteration, severity="error",
-                payload={"note": self._root_cause_note(preexec_findings, root_cause),
-                         "category": root_cause.get("category", ""),
-                         "findings": preexec_findings},
-            )
-        spec_fps = [str(fp.get("id")) for fp in fps if fp.get("id")]
-        try:
-            attestation = verifier.attest(
-                parsed=parsed, exit_code=exec_result.exit_code,
-                duration_ms=int(parsed.get("duration_ms") or exec_result.duration_ms),
-                test_file=test_file,
-                iteration=task.iteration, spec_fps=spec_fps,
-                verification_gap=bool(verification["gap"]),
-                root_cause_category=root_cause.get("category", ""),
-                requirement_spec=spec, run_id=getattr(self.ctx, "run_id", ""),
-            )
-        except VerificationError as exc:
-            attestation = {
-                "version": 2, "signature_alg": "", "valid": False,
-                "reasons": [f"verifier_error:{exc}"],
-                "test_file": test_file, "test_hash": "", "files": {}, "total": 0,
-                "passed": 0, "failed": 0, "assertions": 0,
-                "requirement_hash": "", "code_hash": "",
-                "visible_suite_hash": "", "hidden_suite_hash": "", "env_hash": "",
-                "runner_version": 0, "run_id": getattr(self.ctx, "run_id", ""),
-                "per_case_digest": "",
-                "coverage": self._coverage(parsed.get("cases", []), fp_total, data),
-                "exec": {"exit_code": exec_result.exit_code,
-                         "duration_ms": exec_result.duration_ms},
-                "verification_gap": bool(verification["gap"]),
-                "root_cause_category": root_cause.get("category", ""),
-                "signature": "", "cases": parsed.get("cases", []),
+            final_exec_meta = {
+                "cmd": " ".join(exec_result.cmd), "exit_code": exec_result.exit_code,
+                "log": str((run_dir / "stdout.txt").relative_to(self.ctx.run_dir)).replace("\\", "/"),
+                "runner": str(execution.result_path.relative_to(self.ctx.run_dir)).replace("\\", "/"),
             }
-        effective_cases = attestation.get("cases") or parsed.get("cases", [])
-        coverage = (attestation.get("coverage") if attestation.get("valid")
-                    else self._coverage(effective_cases, fp_total, data))
+
+            # 4) 独立验证（docs/37 P0-2）：只用逐用例记录重算结果，并核对冻结 hash。
+            root_cause = self._root_cause(preexec_findings, parsed.get("cases", []))
+            # 4.1) 执行前体检的归因落事件：Leader 用事件类型判定「回退也改不掉」，一律记成
+            # test_environment_gap 会把「测试文件绕过白名单」误报为缺工具链
+            # （task12-foodlink-spa-03：npm 实际存在，报告却写「外部工具链缺失」并建议加白名单）。
+            if exec_rounds == 1 and preexec_findings:
+                event_type = {
+                    "environment_or_build": "test_environment_gap",
+                    "test_suite_defect": "test_suite_defect",
+                    "delivery_unverifiable": "test_delivery_unverifiable",
+                }.get(str(root_cause.get("category") or ""), "test_preexec_findings")
+                self.ctx.events.emit(
+                    event_type, agent=self.role_id, node=task.node_id,
+                    iteration=task.iteration, severity="error",
+                    payload={"note": self._root_cause_note(preexec_findings, root_cause),
+                             "category": root_cause.get("category", ""),
+                             "findings": preexec_findings},
+                )
+            spec_fps = [str(fp.get("id")) for fp in fps if fp.get("id")]
+            try:
+                attestation = verifier.attest(
+                    parsed=parsed, exit_code=exec_result.exit_code,
+                    duration_ms=int(parsed.get("duration_ms") or exec_result.duration_ms),
+                    test_file=test_file,
+                    iteration=task.iteration, spec_fps=spec_fps,
+                    verification_gap=bool(verification["gap"]),
+                    root_cause_category=root_cause.get("category", ""),
+                    requirement_spec=spec, run_id=getattr(self.ctx, "run_id", ""),
+                )
+            except VerificationError as exc:
+                attestation = {
+                    "version": 2, "signature_alg": "", "valid": False,
+                    "reasons": [f"verifier_error:{exc}"],
+                    "test_file": test_file, "test_hash": "", "files": {}, "total": 0,
+                    "passed": 0, "failed": 0, "assertions": 0,
+                    "requirement_hash": "", "code_hash": "",
+                    "visible_suite_hash": "", "hidden_suite_hash": "", "env_hash": "",
+                    "runner_version": 0, "run_id": getattr(self.ctx, "run_id", ""),
+                    "per_case_digest": "",
+                    "coverage": self._coverage(parsed.get("cases", []), fp_total, data),
+                    "exec": {"exit_code": exec_result.exit_code,
+                             "duration_ms": exec_result.duration_ms},
+                    "verification_gap": bool(verification["gap"]),
+                    "root_cause_category": root_cause.get("category", ""),
+                    "signature": "", "cases": parsed.get("cases", []),
+                }
+            effective_cases = attestation.get("cases") or parsed.get("cases", [])
+            coverage = (attestation.get("coverage") if attestation.get("valid")
+                        else self._coverage(effective_cases, fp_total, data))
+
+            # 4.2) 受限修订后的回归检测（docs/60）：修订后若出现「修订前通过、现在失败」
+            # 的新破坏，立即回滚修订并重跑原冻结套件，绝不接受为了修 2 条而弄坏其它用例。
+            if last_amendment is not None:
+                current_failed = self._failed_refs(effective_cases)
+                newly_failed = sorted(
+                    current_failed - set(last_amendment.get("old_failed") or []))
+                if newly_failed:
+                    restored = self._restore_suite_revision(task, last_amendment, result)
+                    if isinstance(restored, dict):
+                        suite_manifest = restored
+                        data = last_amendment.get("old_data") or data
+                        test_file = str(last_amendment.get("old_test_file") or test_file)
+                        self.ctx.events.emit(
+                            "test_suite_amendment_discarded", agent=self.role_id,
+                            node=task.node_id, iteration=task.iteration, severity="warning",
+                            payload={"newly_failed": newly_failed[:8],
+                                     "note": "受限修订后出现新失败，已回滚修订并重跑原冻结套件"})
+                        last_amendment = None
+                        if exec_rounds < 8:
+                            continue
+                    else:
+                        last_amendment = None
+                else:
+                    last_amendment = None
+
+            # 4.3) 冻结后冲突仲裁（docs/60）：对失败用例逐条对照冻结契约判定
+            # impl_defect / test_defect；仅 test_defect 且带契约依据时做受限修订并重新冻结。
+            failed_count = int(attestation.get("failed") or 0)
+            if (max_amend_rounds > 0 and amend_rounds < max_amend_rounds
+                    and failed_count > 0 and effective_cases
+                    and int(attestation.get("passed") or 0) > 0
+                    and not verification.get("gap") and not channel_blocked_reason
+                    and str(root_cause.get("category") or "") not in (
+                        "environment_or_build", "delivery_unverifiable")
+                    and exec_rounds < 8):
+                pre_failed = self._failed_refs(effective_cases)
+                outcome = self._arbitrate_and_amend_suite(
+                    task, spec, fps, data, test_file, suite_manifest, effective_cases,
+                    verification, result)
+                if isinstance(outcome, dict) and outcome.get("amended"):
+                    last_amendment = {
+                        "old_failed": pre_failed,
+                        "old_data": outcome.get("old_data") or {},
+                        "old_test_file": outcome.get("old_test_file") or test_file,
+                    }
+                    test_file = str(outcome.get("test_file") or test_file)
+                    data = outcome.get("data") or data
+                    suite_manifest = outcome.get("suite_manifest") or suite_manifest
+                    amend_rounds += 1
+                    continue
+            break
+        self.evidence(
+            result, "execution", cmd=final_exec_meta.get("cmd", ""),
+            exit_code=final_exec_meta.get("exit_code"),
+            log=final_exec_meta.get("log", ""), runner=final_exec_meta.get("runner", ""),
+        )
 
         # 5) 缺陷跟踪（含上一轮缺陷的闭环判定）。环境/验证通道/套件自身缺陷导致的失败
         #    只记 blocked（未获得复测证据），不立交付物缺陷，也不把旧缺陷改回 open。
@@ -800,6 +905,8 @@ class TesterAgent(BaseAgent):
             ],
             "case_count": self._case_count(effective_cases, data.get("case_count")),
             "derived_from": str(data.get("derived_from") or ""),
+            # 受限修订留痕（docs/60）：冻结套件经契约仲裁后的修订记录随报告公开
+            "amendments": list(suite_manifest.get("amendments") or []),
             "protocol_note": protocol_note,
             "preexec_findings": preexec_findings,
             "verification": verification,
@@ -964,6 +1071,382 @@ class TesterAgent(BaseAgent):
                         "test": bug["test"],
                     },
                 )
+
+    # ---------------------------------------------------------------- 契约审计/仲裁（docs/60）
+    def _runtime_section(self, section: str) -> Dict[str, Any]:
+        """读取 runtime 下审计/仲裁配置段（缺失时返回空 dict）。"""
+        runtime = getattr(self.ctx.config, "runtime", {}) or {}
+        cfg = runtime.get(section)
+        return dict(cfg) if isinstance(cfg, dict) else {}
+
+    def _contract_audit_enabled(self) -> bool:
+        """当前上下文是否可做契约审计/仲裁调用（无 LLM 或 offline Provider 时跳过）。"""
+        llm = getattr(self.ctx, "llm", None)
+        if llm is None or not callable(getattr(llm, "generate", None)):
+            return False
+        # 仅真实在线 Provider 启用：offline 不认这些 task_kind；单测桩（provider 为空/stub）
+        # 按「未启用」处理，保持既有单测的调用序列与 Prompt 逐字节不变。
+        provider = str(getattr(llm, "provider", "") or "")
+        if not provider or provider in ("offline", "stub"):
+            return False
+        return bool(self._runtime_section("contract_audit").get("enabled", True))
+
+    @staticmethod
+    def _failed_refs(cases: List[Dict[str, Any]]) -> set:
+        """逐用例记录 → 失败用例引用集合（Class.method）。"""
+        return {
+            f"{case.get('class', '')}.{case.get('test', '')}"
+            for case in cases or []
+            if isinstance(case, dict) and case.get("status") != "passed"
+        }
+
+    def _audit_suite_against_contract(
+        self, task: NodeTask, test_file: str, data: Dict[str, Any],
+        generation: Generation, result: AgentResult, fps: List[Dict[str, Any]],
+        spec: Dict[str, Any],
+    ) -> Tuple[Dict[str, Any], Generation]:
+        """冻结前的可见套件契约一致性审计与一次受限修订（docs/60）。
+
+        只修订被审计指出与契约矛盾的用例（其余方法 AST 不变），修订结果必须仍通过
+        覆盖与绑定校验；任何一步失败都退回原套件继续冻结，不阻断测试节点。
+        """
+        if not self._contract_audit_enabled():
+            return data, generation
+        if not isinstance(data, dict) or not data.get("files") or not data.get("cases"):
+            return data, generation
+        files = [item for item in (data.get("files") or [])
+                 if isinstance(item, dict) and str(item.get("path", "")).startswith("tests/")]
+        cases = [item for item in (data.get("cases") or []) if isinstance(item, dict)]
+        if not files or not cases:
+            return data, generation
+        methods = set(extract_test_methods(files).keys())
+        if not methods:
+            return data, generation
+        system, user = build_audit_prompt(spec, files, cases, suite_kind="visible")
+        audit = self.structured_call(
+            task, task_kind="test_contract_audit", system=system, user=user,
+            context={"spec": spec},
+            filename=f"{task.node_id}#{task.iteration}-tester-contract-audit.md",
+        )
+        if audit is None:
+            return data, generation
+        issues = normalize_issues(audit.data, methods)
+        result.metrics["test_contract_audit_issues"] = len(issues)
+        if not issues:
+            self.ctx.events.emit(
+                "test_contract_audit_passed", agent=self.role_id, node=task.node_id,
+                iteration=task.iteration,
+                payload={"methods": len(methods), "cases": len(cases)})
+            return data, generation
+        self.ctx.events.emit(
+            "test_contract_audit_flagged", agent=self.role_id, node=task.node_id,
+            iteration=task.iteration, severity="warning",
+            payload={"issues": issues[:12], "count": len(issues),
+                     "note": "冻结前审计发现用例与契约矛盾/无依据断言，尝试受限修订"})
+        cfg = self._runtime_section("contract_audit")
+        max_repairs = max(0, int(cfg.get("max_repairs", 1) or 0))
+        if max_repairs <= 0:
+            return data, generation
+        target_methods = [item["test"] for item in issues if item.get("test")]
+        system2, user2 = build_repair_prompt(
+            spec, files, cases, issues, mode="repair", target_methods=target_methods)
+        repaired = self.structured_call(
+            task, task_kind="test_contract_repair", system=system2, user=user2,
+            context={"spec": spec},
+            filename=f"{task.node_id}#{task.iteration}-tester-contract-repair.md",
+        )
+        if repaired is None:
+            return data, generation
+        rdata = repaired.data if isinstance(repaired.data, dict) else {}
+        new_files = rdata.get("files")
+        new_cases = merge_cases_by_method(cases, rdata.get("cases"))
+        fp_ids = [str(fp.get("id") or "") for fp in fps if fp.get("id")]
+
+        def _structure_check(file_items: Any, case_items: Any) -> List[str]:
+            return (self._coverage_gaps(case_items, fps)
+                    + self._binding_gaps(file_items, case_items, fp_ids))
+
+        errors = validate_revision(
+            files, new_files, cases, new_cases, target_methods, _structure_check)
+        if not errors:
+            old_paths = sorted(str(item.get("path") or "") for item in files if isinstance(item, dict))
+            new_paths = sorted(str(item.get("path") or "") for item in (new_files or [])
+                               if isinstance(item, dict))
+            if old_paths != new_paths:
+                errors.append("revision_paths_changed")
+        if not errors:
+            old_map = {str(item.get("path")): str(item.get("content") or "")
+                       for item in files if isinstance(item, dict)}
+            new_map = {str(item.get("path")): str(item.get("content") or "")
+                       for item in (new_files or []) if isinstance(item, dict)}
+            if old_map == new_map:
+                errors.append("revision_no_change")
+        if errors:
+            self.ctx.events.emit(
+                "test_contract_repair_rejected", agent=self.role_id, node=task.node_id,
+                iteration=task.iteration, severity="warning",
+                payload={"errors": errors[:10], "cases": target_methods})
+            return data, generation
+        merged = dict(data)
+        merged["files"] = [item for item in (data.get("files") or [])
+                           if not (isinstance(item, dict)
+                                   and str(item.get("path", "")).startswith("tests/"))] \
+            + [item for item in new_files if isinstance(item, dict)]
+        merged["cases"] = [item for item in new_cases if isinstance(item, dict)]
+        written = self._write_test_files(task, {"files": [
+            item for item in merged["files"]
+            if isinstance(item, dict) and str(item.get("path", "")).startswith("tests/")
+        ]}, result)
+        if result.status == "fail" or not written:
+            self.ctx.events.emit(
+                "test_contract_repair_rejected", agent=self.role_id, node=task.node_id,
+                iteration=task.iteration, severity="warning",
+                payload={"errors": ["write_failed"], "cases": target_methods})
+            return data, generation
+        generation.data = merged
+        result.metrics["test_contract_repaired"] = len(target_methods)
+        self.ctx.events.emit(
+            "test_contract_repaired", agent=self.role_id, node=task.node_id,
+            iteration=task.iteration, severity="warning",
+            payload={"cases": target_methods, "issues": issues[:12],
+                     "note": "冻结前已按冻结契约修订问题用例（其余方法 AST 不变）"})
+        return merged, generation
+
+    def _arbitrate_and_amend_suite(
+        self, task: NodeTask, spec: Dict[str, Any], fps: List[Dict[str, Any]],
+        data: Dict[str, Any], test_file: str, manifest: Dict[str, Any],
+        effective_cases: List[Dict[str, Any]], verification: Dict[str, Any],
+        result: AgentResult,
+    ) -> Optional[Dict[str, Any]]:
+        """冻结后失败用例的契约仲裁与受限修订（docs/60）。
+
+        对尚未仲裁过的失败用例逐条判定 impl_defect / test_defect；仅 test_defect
+        且带契约依据时，按修订 Prompt 改写目标方法、校验其余方法 AST 不变后重新冻结。
+        """
+        manifest = manifest if isinstance(manifest, dict) else {}
+        failing_records = [case for case in effective_cases
+                           if isinstance(case, dict) and case.get("status") != "passed"]
+        if not failing_records:
+            return None
+        arbitrations = dict(manifest.get("arbitrations") or {})
+        pending: List[Dict[str, Any]] = []
+        for case in failing_records:
+            method = str(case.get("test") or "")
+            if method in arbitrations:
+                continue
+            pending.append({
+                "test": f"{case.get('class', '')}.{method}",
+                "fp_id": case.get("fp_id", ""),
+                "category": case.get("category", ""),
+                "message": case.get("message", ""),
+            })
+        if not pending:
+            return None
+        cfg = self._runtime_section("test_suite_arbitration")
+        max_calls = int(cfg.get("max_calls", 4) or 4)
+        events = getattr(self.ctx.events, "events", []) or []
+        calls_done = sum(1 for event in events
+                         if getattr(event, "type", "") == "test_contract_arbitration_called")
+        if calls_done >= max_calls:
+            return None
+        old_files: List[Dict[str, str]] = []
+        for path in sorted(manifest.get("files") or {}):
+            candidate = self.ctx.run_dir / "frozen_tests" / path
+            try:
+                content = candidate.read_text(encoding="utf-8") if candidate.is_file() else ""
+            except OSError:
+                content = ""
+            if content:
+                old_files.append({"path": path, "content": content})
+        if not old_files:
+            return None
+        self.ctx.events.emit(
+            "test_contract_arbitration_called", agent=self.role_id, node=task.node_id,
+            iteration=task.iteration,
+            payload={"failed": len(failing_records), "pending": len(pending)})
+        system, user = build_arbitration_prompt(
+            spec, old_files, pending, suite_kind="visible")
+        generation = self.structured_call(
+            task, task_kind="test_contract_arbitration", system=system, user=user,
+            context={"spec": spec},
+            filename=(f"{task.node_id}#{task.iteration}-tester-contract-arbitration"
+                      f"-{calls_done + 1}.md"),
+        )
+        if generation is None:
+            return None
+        verdicts = normalize_verdicts(generation.data, pending)
+        updates = {
+            ref.rsplit(".", 1)[-1]: dict(info, iteration=task.iteration)
+            for ref, info in verdicts.items()
+        }
+        merged_arbs = dict(arbitrations)
+        merged_arbs.update(updates)
+        verifier = self._verifier()
+        verifier.update_metadata({"arbitrations": merged_arbs})
+        manifest = verifier.load_manifest() or manifest
+        test_defects = [ref for ref, info in verdicts.items()
+                        if info.get("verdict") == "test_defect"]
+        impl_defects = [ref for ref, info in verdicts.items()
+                        if info.get("verdict") != "test_defect"]
+        self.ctx.events.emit(
+            "test_contract_arbitrated", agent=self.role_id, node=task.node_id,
+            iteration=task.iteration, severity="warning" if test_defects else "info",
+            payload={
+                "cases": [{"test": ref, **info} for ref, info in verdicts.items()],
+                "test_defect": len(test_defects), "impl_defect": len(impl_defects),
+            })
+        if not test_defects:
+            return None
+        old_cases = [item for item in (manifest.get("cases_full") or [])
+                     if isinstance(item, dict)]
+        if not old_cases:
+            old_cases = reconstruct_cases(manifest)
+        issues = [{
+            "test": ref,
+            "kind": verdicts[ref].get("kind", ""),
+            "detail": verdicts[ref].get("reason", ""),
+            "contract_ref": verdicts[ref].get("contract_ref", ""),
+            "fix": verdicts[ref].get("suggested_fix", ""),
+        } for ref in test_defects]
+        target_methods = [ref.rsplit(".", 1)[-1] for ref in test_defects]
+        system2, user2 = build_repair_prompt(
+            spec, old_files, old_cases, issues, mode="amend", target_methods=target_methods)
+        repaired = self.structured_call(
+            task, task_kind="test_contract_amendment", system=system2, user=user2,
+            context={"spec": spec},
+            filename=(f"{task.node_id}#{task.iteration}-tester-contract-amendment"
+                      f"-{calls_done + 1}.md"),
+        )
+        if repaired is None:
+            return None
+        rdata = repaired.data if isinstance(repaired.data, dict) else {}
+        new_files = rdata.get("files")
+        new_cases = merge_cases_by_method(old_cases, rdata.get("cases"))
+        fp_ids = [str(fp.get("id") or "") for fp in fps if fp.get("id")]
+
+        def _structure_check(file_items: Any, case_items: Any) -> List[str]:
+            return (self._coverage_gaps(case_items, fps)
+                    + self._binding_gaps(file_items, case_items, fp_ids))
+
+        errors = validate_revision(
+            old_files, new_files, old_cases, new_cases, target_methods, _structure_check)
+        if not errors:
+            old_paths = sorted(str(item.get("path") or "") for item in old_files)
+            new_paths = sorted(str(item.get("path") or "") for item in (new_files or [])
+                               if isinstance(item, dict))
+            if old_paths != new_paths:
+                errors.append("revision_paths_changed")
+        if not errors:
+            old_map = {item["path"]: item["content"] for item in old_files}
+            new_map = {str(item.get("path")): str(item.get("content") or "")
+                       for item in (new_files or []) if isinstance(item, dict)}
+            if old_map == new_map:
+                errors.append("revision_no_change")
+        if errors:
+            self.ctx.events.emit(
+                "test_suite_amendment_rejected", agent=self.role_id, node=task.node_id,
+                iteration=task.iteration, severity="warning",
+                payload={"errors": errors[:10], "cases": test_defects})
+            return None
+        old_digest = str(manifest.get("digest") or "")
+        amendment = {
+            "iteration": int(task.iteration),
+            "at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "kind": "contract_amendment",
+            "cases": issues,
+            "old_digest": old_digest,
+            "old_failed": sorted(
+                f"{case.get('class', '')}.{case.get('test', '')}"
+                for case in failing_records),
+        }
+        written = self._write_test_files(task, {"files": new_files}, result)
+        if result.status == "fail" or not written:
+            self.ctx.events.emit(
+                "test_suite_amendment_rejected", agent=self.role_id, node=task.node_id,
+                iteration=task.iteration, severity="warning",
+                payload={"errors": ["write_failed"], "cases": test_defects})
+            return None
+        new_data = dict(data or {})
+        non_test_files = [item for item in (data.get("files") or [])
+                          if not (isinstance(item, dict)
+                                  and str(item.get("path", "")).startswith("tests/"))] \
+            if isinstance(data, dict) else []
+        new_data["files"] = non_test_files + [item for item in new_files
+                                              if isinstance(item, dict)]
+        new_data["cases"] = [item for item in new_cases if isinstance(item, dict)]
+        try:
+            new_manifest = verifier.freeze(
+                test_file, task.iteration, case_meta=new_cases,
+                suite_files=manifest.get("suite_files") or [
+                    str(item.get("path")) for item in new_files if isinstance(item, dict)],
+                metadata={
+                    "amendments": list(manifest.get("amendments") or []) + [amendment],
+                    "arbitrations": merged_arbs,
+                    "cases_full": [item for item in new_cases if isinstance(item, dict)],
+                },
+            )
+        except VerificationError as exc:
+            self.ctx.events.emit(
+                "test_suite_amendment_rejected", agent=self.role_id, node=task.node_id,
+                iteration=task.iteration, severity="error",
+                payload={"errors": [f"refreeze_failed:{exc}"], "cases": test_defects})
+            return None
+        self.ctx.events.emit(
+            "test_suite_amended", agent=self.role_id, node=task.node_id,
+            iteration=task.iteration, severity="warning",
+            payload={
+                "cases": test_defects, "issues": issues,
+                "old_digest": old_digest,
+                "new_digest": str(new_manifest.get("digest") or ""),
+                "note": "仲裁确认用例与契约矛盾，已受限修订并重新冻结可见套件",
+            })
+        old_data = dict(data or {})
+        old_data["files"] = old_files
+        old_data["cases"] = old_cases
+        return {
+            "amended": True, "test_file": test_file, "data": new_data,
+            "suite_manifest": new_manifest,
+            "old_data": old_data, "old_test_file": test_file,
+        }
+
+    def _restore_suite_revision(
+        self, task: NodeTask, last_amendment: Dict[str, Any], result: AgentResult,
+    ) -> Optional[Dict[str, Any]]:
+        """回滚一次受限修订（修订后出现新失败时），重新冻结原套件并保留回滚记录。"""
+        old_data = last_amendment.get("old_data") or {}
+        old_files = [item for item in (old_data.get("files") or [])
+                     if isinstance(item, dict)
+                     and str(item.get("path", "")).startswith("tests/")]
+        old_cases = [item for item in (old_data.get("cases") or []) if isinstance(item, dict)]
+        if not old_files or not old_cases:
+            return None
+        written = self._write_test_files(task, {"files": old_files}, result)
+        if result.status == "fail" or not written:
+            return None
+        verifier = self._verifier()
+        try:
+            current = verifier.load_manifest() or {}
+        except VerificationError:
+            current = {}
+        test_file = str(current.get("test_file") or last_amendment.get("old_test_file") or written)
+        record = {
+            "iteration": int(task.iteration),
+            "at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "kind": "revert",
+            "reason": "amendment_caused_new_failures",
+        }
+        try:
+            return verifier.freeze(
+                test_file, task.iteration, case_meta=old_cases,
+                suite_files=current.get("suite_files"),
+                metadata={
+                    "amendments": list(current.get("amendments") or []) + [record],
+                    "arbitrations": current.get("arbitrations") or {},
+                    "cases_full": old_cases,
+                },
+            )
+        except VerificationError:
+            return None
 
     def _target_package(self) -> str:
         """契约声明的被测包名（与 `build_prompt` 下发给模型的 `package_hint` 同源）。

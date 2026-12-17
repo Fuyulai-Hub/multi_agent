@@ -5,18 +5,40 @@ from __future__ import annotations
 import json
 import time
 from contextlib import nullcontext
+from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from ..contract import (
     CONTRACT_RELATIVE,
     ContractError,
     extract_clauses,
     freeze_contract,
+    hidden_suite_dir,
     load_frozen_contract,
     validate_contract,
 )
-from ..hidden import HiddenSuiteError, build_generation_prompt, create_hidden_suite
+from ..hidden import (
+    HiddenSuiteError,
+    build_generation_prompt,
+    create_hidden_suite,
+    record_hidden_arbitrations,
+    rewrite_hidden_suite,
+    validate_generated_suite,
+)
+from ..prompts import PromptBundle
+from ..testaudit import (
+    build_arbitration_prompt,
+    build_audit_prompt,
+    build_repair_prompt,
+    extract_test_methods,
+    merge_cases_by_method,
+    normalize_issues,
+    normalize_verdicts,
+    reconstruct_cases,
+    validate_revision,
+)
+from ..verifier import TestVerifier, VerificationError, verify_signed
 from ..intent import (
     DEFAULT_DELIVERY_SHAPE,
     DELIVERY_SHAPES,
@@ -27,7 +49,6 @@ from ..intent import (
 )
 from ..llm import Generation
 from ..projectdocs import directive_shape
-from ..prompts import PromptBundle
 from ..schemas import AgentResult, NodeTask
 from .base import BaseAgent, Perception
 
@@ -471,6 +492,12 @@ class ProductAgent(BaseAgent):
         attempt_log: List[Dict[str, Any]] = []
         attempt = 1
         repaired: List[str] = []
+        audit_repairs = 0
+        max_audit_repairs = max(0, int(self._audit_runtime("contract_audit").get(
+            "max_hidden_repairs", 1) or 0))
+        # 最近一次结构合法的候选：审计触发的修复重生成若只输出 files 漏掉 cases 等
+        # 结构错误，回退冻结这份候选（审计问题留给验收门禁仲裁），不让整轮在 intake 作废。
+        fallback_valid: Optional[Dict[str, Any]] = None
         while True:
             remaining_total = (None if generation_deadline is None
                                else generation_deadline - time.monotonic())
@@ -552,6 +579,42 @@ class ProductAgent(BaseAgent):
                 )
                 return None
             try:
+                # 冻结前先做结构校验 + 契约一致性审计（docs/60）：结构错误沿用原有
+                # 「回灌错误重生成」通道；审计发现契约冲突/无依据断言时同样回灌修复，
+                # 避免把注定失败（换实现也过不了）的隐藏用例冻结到验收门禁。
+                outcome = validate_generated_suite(generation.data, frozen_spec)
+                if outcome["errors"]:
+                    raise HiddenSuiteError(
+                        "隐藏套件结构校验失败: " + "; ".join(outcome["errors"][:8]))
+                fallback_valid = {"data": generation.data, "attempt": attempt, "audit_issues": [],
+                                  "generation": generation.to_dict()}
+                audit_issues: List[Dict[str, str]] = []
+                pre_freeze_hidden = bool(
+                    self._audit_runtime("contract_audit").get("pre_freeze_hidden", False))
+                if pre_freeze_hidden and self._contract_audit_enabled():
+                    audited = self._audit_hidden_candidate(
+                        task, frozen_spec, generation.data, prompt_dir,
+                        attempt=attempt,
+                    )
+                    if audited is not None:
+                        audit_issues = audited
+                        if audit_issues:
+                            self.ctx.events.emit(
+                                "hidden_contract_audit_flagged", agent=self.role_id,
+                                node=task.node_id, iteration=task.iteration, severity="warning",
+                                payload={"attempt": attempt, "issues": audit_issues[:12],
+                                         "count": len(audit_issues)},
+                            )
+                        else:
+                            self.ctx.events.emit(
+                                "hidden_contract_audit_passed", agent=self.role_id,
+                                node=task.node_id, iteration=task.iteration,
+                                payload={"attempt": attempt,
+                                         "test_count": len(outcome["cases"])},
+                            )
+                    fallback_valid["audit_issues"] = list(audit_issues)
+                # 冻结当前（结构合法的）套件；审计问题不触发整份重生成（实测每次只 flag
+                # 1 条却花 8 分钟重生成且常缺 cases），改为冻结后对问题用例做受限修订。
                 artifact = create_hidden_suite(
                     config=self.ctx.config,
                     run_dir=self.ctx.run_dir,
@@ -564,9 +627,58 @@ class ProductAgent(BaseAgent):
                     package=package,
                     generation=generation.to_dict(),
                 )
+                if audit_issues:
+                    result.metrics["hidden_contract_audit_issues"] = audit_issues[:20]
+                    amended_artifact = self._amend_hidden_after_audit(
+                        task, frozen_spec, generation.data, artifact, audit_issues,
+                        package=package,
+                        contract_hash=str(frozen.get("contract_hash") or ""))
+                    if amended_artifact is not None:
+                        artifact = amended_artifact
+                    else:
+                        self.ctx.events.emit(
+                            "hidden_contract_audit_unresolved", agent=self.role_id,
+                            node=task.node_id, iteration=task.iteration, severity="warning",
+                            payload={"attempt": attempt, "issues": audit_issues[:12],
+                                     "note": "受限修订未成功，保留原冻结套件；验收门禁仍会独立仲裁"},
+                        )
                 break
             except HiddenSuiteError as exc:
                 if attempt >= max_attempts:
+                    # 回退：审计触发的重生成把结构改坏（如只输出 files 漏掉 cases）时，
+                    # 不让整轮 intake 失败——冻结最近一次结构合法的候选，审计问题
+                    # 已在 fallback_valid 中记录并会在验收门禁由仲裁处理。
+                    if fallback_valid is not None:
+                        try:
+                            artifact = create_hidden_suite(
+                                config=self.ctx.config,
+                                run_dir=self.ctx.run_dir,
+                                sandbox=self.ctx.sandbox,
+                                run_id=str(self.ctx.run_id),
+                                spec=frozen_spec,
+                                contract_hash=str(frozen.get("contract_hash") or ""),
+                                data=fallback_valid["data"],
+                                iteration=task.iteration,
+                                package=package,
+                                generation=fallback_valid.get("generation") or generation.to_dict(),
+                            )
+                            result.metrics["hidden_suite_fallback_from_attempt"] = int(
+                                fallback_valid.get("attempt") or 0)
+                            self.ctx.events.emit(
+                                "hidden_suite_audit_fallback", agent=self.role_id,
+                                node=task.node_id, iteration=task.iteration,
+                                severity="warning",
+                                payload={
+                                    "fallback_attempt": fallback_valid.get("attempt"),
+                                    "last_error": str(exc)[:300],
+                                    "audit_issues": fallback_valid.get("audit_issues") or [],
+                                    "note": ("后续修复尝试未产出结构合法套件：回退冻结最近一次"
+                                             "结构合法的候选，审计问题留待验收门禁仲裁"),
+                                },
+                            )
+                            break
+                        except HiddenSuiteError:
+                            pass
                     result.status = "fail"
                     result.error = f"隐藏用例冻结失败: {exc}"
                     result.summary = result.error
@@ -611,6 +723,443 @@ class ProductAgent(BaseAgent):
         )
         return artifact
 
+    # ---------------------------------------------------------------- 契约审计/仲裁（docs/60）
+    def _amend_hidden_after_audit(
+        self, task: NodeTask, spec: Dict[str, Any], data: Dict[str, Any],
+        artifact: Dict[str, Any], issues: List[Dict[str, str]], *,
+        package: str, contract_hash: str,
+    ) -> Optional[Dict[str, Any]]:
+        """冻结前审计发现的问题：冻结后做一次受限修订并重新冻结（只改被指出的方法）。"""
+        old_cases = [item for item in (data.get("cases") or []) if isinstance(item, dict)]
+        files = [
+            {"path": str(item.get("path")), "content": str(item.get("content") or "")}
+            for item in (data.get("files") or [])
+            if isinstance(item, dict) and str(item.get("path", "")).startswith("tests/")
+        ]
+        if not files or not old_cases:
+            return None
+        target_methods = sorted({str(item.get("test")) for item in issues
+                                 if item.get("test")})
+        system, user = build_repair_prompt(
+            spec, files, old_cases, issues, mode="amend", target_methods=target_methods)
+        generation = self._structured_call(
+            task, task_kind="hidden_test_amendment", system=system, user=user,
+            context={"spec": spec},
+            filename=f"{task.node_id}_hidden_audit_amendment_iter{task.iteration:02d}.md",
+        )
+        if generation is None:
+            return None
+        new_data = generation.data if isinstance(generation.data, dict) else {}
+        new_files = new_data.get("files")
+        new_cases = merge_cases_by_method(old_cases, new_data.get("cases"))
+
+        def _structure_check(file_items: Any, case_items: Any) -> List[str]:
+            return validate_generated_suite(
+                {"files": file_items, "cases": case_items}, spec)["errors"]
+
+        errors = validate_revision(
+            files, new_files, old_cases, new_cases, target_methods, _structure_check)
+        if not errors:
+            old_map = {item["path"]: item["content"] for item in files}
+            new_map = {str(item.get("path")): str(item.get("content") or "")
+                       for item in (new_files or []) if isinstance(item, dict)}
+            if old_map == new_map:
+                errors.append("revision_no_change")
+        if errors:
+            self.ctx.events.emit(
+                "hidden_contract_audit_amendment_rejected", agent=self.role_id,
+                node=task.node_id, iteration=task.iteration, severity="warning",
+                payload={"errors": errors[:10], "cases": target_methods})
+            return None
+        old_digest = str(artifact.get("manifest_digest") or "")
+        amendment = {
+            "iteration": int(task.iteration),
+            "at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "kind": "contract_audit_amendment",
+            "cases": issues,
+            "old_digest": old_digest,
+        }
+        try:
+            new_artifact = rewrite_hidden_suite(
+                config=self.ctx.config, run_dir=self.ctx.run_dir, sandbox=self.ctx.sandbox,
+                run_id=str(self.ctx.run_id), spec=spec, contract_hash=contract_hash,
+                data={"files": new_files, "cases": new_cases},
+                iteration=task.iteration, package=package,
+                amendment=amendment, arbitrations={},
+            )
+        except HiddenSuiteError as exc:
+            self.ctx.events.emit(
+                "hidden_contract_audit_amendment_rejected", agent=self.role_id,
+                node=task.node_id, iteration=task.iteration, severity="warning",
+                payload={"errors": [str(exc)[:300]], "cases": target_methods})
+            return None
+        self.ctx.events.emit(
+            "hidden_contract_audit_amended", agent=self.role_id, node=task.node_id,
+            iteration=task.iteration, severity="warning",
+            payload={"cases": target_methods, "issues": issues[:12],
+                     "old_digest": old_digest,
+                     "new_digest": str(new_artifact.get("manifest_digest") or ""),
+                     "note": "冻结前审计问题已做受限修订并重新冻结（其余方法 AST 不变）"})
+        return new_artifact
+    def _audit_runtime(self, section: str) -> Dict[str, Any]:
+        """读取 runtime 下审计相关配置段（缺失时返回空 dict）。"""
+        runtime = getattr(self.ctx.config, "runtime", {}) or {}
+        cfg = runtime.get(section)
+        return dict(cfg) if isinstance(cfg, dict) else {}
+
+    def _contract_audit_enabled(self) -> bool:
+        """当前上下文是否可做契约审计/仲裁调用（无 LLM 或 offline Provider 时跳过）。"""
+        llm = getattr(self.ctx, "llm", None)
+        if llm is None or not callable(getattr(llm, "generate", None)):
+            return False
+        # 仅真实在线 Provider 启用：offline 不认这些 task_kind；单测桩（provider 为空/stub）
+        # 按「未启用」处理，保持既有单测的调用序列与 Prompt 逐字节不变。
+        provider = str(getattr(llm, "provider", "") or "")
+        if not provider or provider in ("offline", "stub"):
+            return False
+        return bool(self._audit_runtime("contract_audit").get("enabled", True))
+
+    def _structured_call(
+        self, task: NodeTask, *, task_kind: str, system: str, user: str,
+        context: Optional[Dict[str, Any]], filename: str,
+    ) -> Optional[Generation]:
+        """一次带留痕的旁路结构化调用（Prompt 落盘 + trace + 实时通道）；失败返回 None。
+
+        审计/仲裁是增益通道：调用异常、输出不可解析都只记事件并返回 None，
+        由调用方按「未改变原流程」继续，不得打断主链路。
+        """
+        run_dir = getattr(self.ctx, "run_dir", None)
+        prompt_path: Optional[Path] = None
+        if run_dir is not None:
+            try:
+                prompt_path = Path(run_dir) / "prompts" / filename
+                prompt_path.parent.mkdir(parents=True, exist_ok=True)
+                prompt_path.write_text(
+                    f"<<<SYSTEM>>>\n{system}\n<<<USER>>>\n{user}", encoding="utf-8")
+            except OSError:
+                prompt_path = None
+        bundle = PromptBundle(
+            role=self.role_id, node=task.node_id, task_kind=task_kind,
+            iteration=task.iteration, system=system, user=user,
+            context=dict(context or {}),
+            token_estimate=(len(system) + len(user)) // 3, path=prompt_path,
+        )
+        try:
+            self._begin_live(task, task_kind=task_kind)
+            generation = self.ctx.llm.generate(task_kind, bundle, dict(context or {}))
+        except Exception as exc:  # noqa: BLE001 - 增益通道失败不得打断节点
+            self.ctx.events.emit(
+                f"{task_kind}_failed", agent=self.role_id, node=task.node_id,
+                iteration=task.iteration, severity="warning",
+                payload={"error": f"{type(exc).__name__}: {exc}"},
+            )
+            return None
+        self._trace_llm(task, bundle, generation,
+                        error=str(getattr(generation, "error", "") or ""), task_kind=task_kind)
+        if getattr(generation, "error", "") or not isinstance(
+                getattr(generation, "data", None), dict):
+            self.ctx.events.emit(
+                f"{task_kind}_failed", agent=self.role_id, node=task.node_id,
+                iteration=task.iteration, severity="warning",
+                payload={"error": str(
+                    getattr(generation, "error", "") or "输出不是可解析的 JSON")[:300]},
+            )
+            return None
+        return generation
+
+    def _audit_hidden_candidate(
+        self, task: NodeTask, spec: Dict[str, Any], data: Dict[str, Any],
+        prompt_dir: Path, *, attempt: int = 1,
+    ) -> Optional[List[Dict[str, str]]]:
+        """冻结前审计隐藏套件候选（只读）；返回问题列表，调用失败返回 None。"""
+        files = [item for item in (data.get("files") or []) if isinstance(item, dict)]
+        cases = [item for item in (data.get("cases") or []) if isinstance(item, dict)]
+        methods = set(extract_test_methods(files).keys())
+        system, user = build_audit_prompt(spec, files, cases, suite_kind="hidden")
+        generation = self._structured_call(
+            task, task_kind="hidden_contract_audit", system=system, user=user,
+            context={"spec": spec},
+            filename=f"{task.node_id}_hidden_audit_iter{task.iteration:02d}_attempt{attempt:02d}.md",
+        )
+        if generation is None:
+            return None
+        return normalize_issues(generation.data, methods)
+
+    @staticmethod
+    def _hidden_audit_repair_block(issues: List[Dict[str, str]]) -> str:
+        """把契约审计问题转成重生成时的修复要求（只改测试侧期望，不改契约）。"""
+        lines = "\n".join(
+            f"- {item.get('test')}: [{item.get('kind')}] {item.get('detail')}"
+            f"；契约依据：{item.get('contract_ref') or '（未给出，按契约规则机械推导）'}"
+            f"；测试侧修正：{item.get('fix') or '按契约规则/样例修正期望值'}"
+            for item in issues[:20]
+        )
+        return (
+            "## 隐藏套件契约一致性审计发现的问题（必须在测试侧修正，不得沿用错误期望）\n"
+            + lines
+            + "\n\n请重新输出完整 JSON（顶层必须同时包含 files 与 cases 两个字段，缺一不可；"
+            "两者都全量重写）：逐条修正上述用例的断言/输入/期望值，使其与冻结契约一致；"
+            "不得删除用例、不得减少功能点覆盖、每个 test_* 方法在 cases 中必须有同名 "
+            "test_{category}_{op}_{name} 条目一一对应；其余未涉及的用例保持正确。"
+        )
+
+    @staticmethod
+    def _read_hidden_frozen_file(root: Path, test_file: str, manifest: Dict[str, Any]) -> str:
+        """读取隐藏套件冻结副本里的入口测试文件内容（只读冻结副本优先）。"""
+        if not test_file:
+            return ""
+        for base in (root / "frozen_tests", root):
+            candidate = base / test_file
+            try:
+                if candidate.is_file():
+                    return candidate.read_text(encoding="utf-8")
+            except OSError:
+                continue
+        return ""
+
+    def arbitrate_and_amend_hidden(
+        self, *, node_id: str, iteration: int, snapshot: Dict[str, Any],
+        hidden: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """验收门禁的隐藏用例冲突仲裁与受限修订（docs/60）。
+
+        返回字典：
+        - ``amended``：是否已修订并重新冻结隐藏套件；
+        - ``artifact``：修订后的 hidden_suite 产物（amended=True 时）；
+        - ``old_data`` / ``old_failed``：修订前快照，供回滚使用；
+        - ``verdicts`` / ``test_defects`` / ``impl_defects``：仲裁结论。
+        """
+        out: Dict[str, Any] = {
+            "amended": False, "verdicts": {}, "test_defects": [],
+            "impl_defects": [], "artifact": None,
+        }
+        cfg = self._audit_runtime("hidden_contract_arbitration")
+        if not self._contract_audit_enabled() or not bool(cfg.get("enabled", True)):
+            return out
+        report = hidden.get("report") if isinstance(hidden.get("report"), dict) else {}
+        failures = [item for item in (report.get("failures") or [])
+                    if isinstance(item, dict) and str(item.get("test") or "")]
+        if not failures:
+            return out
+        summary = hidden.get("summary") if isinstance(hidden.get("summary"), dict) else {}
+        if summary and int(summary.get("passed") or 0) <= 0:
+            # 全部隐藏用例都失败：更像是实现整体不可用（缺入口/导入崩溃），逐条仲裁
+            # 只会白烧一次长调用；直接让门禁按实现缺陷回退修复。
+            return out
+        spec = snapshot.get("requirement_spec") if isinstance(
+            snapshot.get("requirement_spec"), dict) else {}
+        artifact = snapshot.get("hidden_suite") if isinstance(
+            snapshot.get("hidden_suite"), dict) else {}
+        contract = snapshot.get("requirement_contract") if isinstance(
+            snapshot.get("requirement_contract"), dict) else {}
+        contract_hash = str(contract.get("contract_hash") or "")
+        package = str(artifact.get("package") or spec.get("package") or "")
+        run_id = str(getattr(self.ctx, "run_id", "") or "")
+        root = hidden_suite_dir(self.ctx.config.workspace_dir, run_id)
+        try:
+            meta = json.loads((root / "hidden_meta.json").read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            meta = {}
+        if not isinstance(meta, dict) or not verify_signed(meta, config=self.ctx.config):
+            self.ctx.events.emit(
+                "hidden_contract_arbitration_skipped", agent=self.role_id, node=node_id,
+                iteration=iteration, severity="warning",
+                payload={"reason": "hidden_meta_untrusted"})
+            return out
+        arbitrations = dict(meta.get("arbitrations") or {})
+        pending = [item for item in failures
+                   if str(item.get("test")).rsplit(".", 1)[-1] not in arbitrations]
+        if not pending:
+            return out
+        max_calls = int(cfg.get("max_calls", 4) or 4)
+        events = getattr(self.ctx.events, "events", []) or []
+        calls_done = sum(1 for event in events
+                         if getattr(event, "type", "") == "hidden_contract_arbitration_called")
+        if calls_done >= max_calls:
+            return out
+        sandbox = getattr(self.ctx, "sandbox", None)
+        try:
+            verifier = TestVerifier(
+                root, root, events=self.ctx.events, config=self.ctx.config,
+                sandbox=sandbox, run_id=run_id,
+                code_root=getattr(sandbox, "root", root),
+                attestation_path=Path(self.ctx.run_dir) / "hidden_attestation.json",
+            )
+            manifest = verifier.load_manifest()
+        except Exception:  # noqa: BLE001 - 清单不可信时不做仲裁
+            manifest = None
+        if not isinstance(manifest, dict):
+            return out
+        test_file = str(manifest.get("test_file") or "")
+        files: List[Dict[str, str]] = []
+        for relative in sorted((manifest.get("files") or {}).keys()):
+            item_content = self._read_hidden_frozen_file(root, str(relative), manifest)
+            if item_content:
+                files.append({"path": str(relative), "content": item_content})
+        if not files:
+            return out
+        task = NodeTask(node_id=node_id, title="验收门禁", role=self.role_id, kind="gate",
+                        iteration=iteration)
+        self.ctx.events.emit(
+            "hidden_contract_arbitration_called", agent=self.role_id, node=node_id,
+            iteration=iteration,
+            payload={"failed": len(failures), "pending": len(pending)})
+        system, user = build_arbitration_prompt(spec, files, pending, suite_kind="hidden")
+        generation = self._structured_call(
+            task, task_kind="hidden_test_arbitration", system=system, user=user,
+            context={"spec": spec},
+            filename=f"{node_id}_hidden_arbitration_iter{iteration:02d}_{calls_done + 1}.md",
+        )
+        if generation is None:
+            return out
+        verdicts = normalize_verdicts(generation.data, pending)
+        updates = {
+            ref.rsplit(".", 1)[-1]: dict(info, iteration=iteration)
+            for ref, info in verdicts.items()
+        }
+        record_hidden_arbitrations(config=self.ctx.config, run_id=run_id, updates=updates)
+        test_defects = [ref for ref, info in verdicts.items()
+                        if info.get("verdict") == "test_defect"]
+        impl_defects = [ref for ref, info in verdicts.items()
+                        if info.get("verdict") != "test_defect"]
+        out.update({"verdicts": verdicts, "test_defects": test_defects,
+                    "impl_defects": impl_defects})
+        self.ctx.events.emit(
+            "hidden_contract_arbitrated", agent=self.role_id, node=node_id,
+            iteration=iteration, severity="warning" if test_defects else "info",
+            payload={
+                "cases": [{"test": ref, **info} for ref, info in verdicts.items()],
+                "test_defect": len(test_defects), "impl_defect": len(impl_defects),
+            })
+        if not test_defects:
+            return out
+        old_cases = reconstruct_cases(manifest)
+        issues = [{
+            "test": ref,
+            "kind": verdicts[ref].get("kind", ""),
+            "detail": verdicts[ref].get("reason", ""),
+            "contract_ref": verdicts[ref].get("contract_ref", ""),
+            "fix": verdicts[ref].get("suggested_fix", ""),
+        } for ref in test_defects]
+        target_methods = [ref.rsplit(".", 1)[-1] for ref in test_defects]
+        system2, user2 = build_repair_prompt(
+            spec, files, old_cases, issues, mode="amend", target_methods=target_methods)
+        amendment_gen = self._structured_call(
+            task, task_kind="hidden_test_amendment", system=system2, user=user2,
+            context={"spec": spec},
+            filename=f"{node_id}_hidden_amendment_iter{iteration:02d}.md",
+        )
+        if amendment_gen is None:
+            return out
+        new_data = amendment_gen.data if isinstance(amendment_gen.data, dict) else {}
+        new_files = new_data.get("files")
+        new_cases = merge_cases_by_method(old_cases, new_data.get("cases"))
+
+        def _structure_check(file_items: Any, case_items: Any) -> List[str]:
+            return validate_generated_suite(
+                {"files": file_items, "cases": case_items}, spec)["errors"]
+
+        errors = validate_revision(files, new_files, old_cases, new_cases,
+                                   target_methods, _structure_check)
+        if errors:
+            self.ctx.events.emit(
+                "hidden_suite_amendment_rejected", agent=self.role_id, node=node_id,
+                iteration=iteration, severity="warning",
+                payload={"errors": errors[:10], "cases": test_defects})
+            return out
+        old_content_map = {item["path"]: str(item.get("content") or "") for item in files}
+        new_content_map = {
+            str(item.get("path")): str(item.get("content") or "")
+            for item in (new_files or []) if isinstance(item, dict)
+        }
+        if new_content_map == old_content_map:
+            self.ctx.events.emit(
+                "hidden_suite_amendment_rejected", agent=self.role_id, node=node_id,
+                iteration=iteration, severity="warning",
+                payload={"errors": ["no_change"], "cases": test_defects})
+            return out
+        old_digest = str(manifest.get("digest") or "")
+        old_failed = sorted(str(item.get("test") or "") for item in failures)
+        amendment = {
+            "iteration": int(iteration),
+            "at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "kind": "contract_amendment",
+            "cases": issues,
+            "old_digest": old_digest,
+            "old_failed": old_failed,
+        }
+        try:
+            new_artifact = rewrite_hidden_suite(
+                config=self.ctx.config, run_dir=self.ctx.run_dir, sandbox=sandbox,
+                run_id=run_id, spec=spec, contract_hash=contract_hash,
+                data={"files": new_files, "cases": new_cases},
+                iteration=iteration, package=package, amendment=amendment,
+                arbitrations={},
+            )
+        except HiddenSuiteError as exc:
+            self.ctx.events.emit(
+                "hidden_suite_amendment_rejected", agent=self.role_id, node=node_id,
+                iteration=iteration, severity="error",
+                payload={"errors": [str(exc)[:300]], "cases": test_defects})
+            return out
+        out.update({
+            "amended": True, "artifact": new_artifact,
+            "old_data": {"files": files, "cases": old_cases},
+            "old_failed": old_failed, "old_digest": old_digest,
+        })
+        self.ctx.events.emit(
+            "hidden_suite_amended", agent=self.role_id, node=node_id,
+            iteration=iteration, severity="warning",
+            payload={
+                "cases": test_defects, "issues": issues,
+                "old_digest": old_digest,
+                "new_digest": str(new_artifact.get("manifest_digest") or ""),
+                "note": "仲裁确认测试与契约矛盾，已受限修订并重新冻结隐藏套件",
+            })
+        return out
+
+    def restore_hidden_suite(
+        self, *, node_id: str, iteration: int, snapshot: Dict[str, Any],
+        old_data: Dict[str, Any], rationale: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        """回滚一次隐藏套件修订（修订后出现新破坏时由验收门禁调用）。"""
+        spec = snapshot.get("requirement_spec") if isinstance(
+            snapshot.get("requirement_spec"), dict) else {}
+        artifact = snapshot.get("hidden_suite") if isinstance(
+            snapshot.get("hidden_suite"), dict) else {}
+        contract = snapshot.get("requirement_contract") if isinstance(
+            snapshot.get("requirement_contract"), dict) else {}
+        run_id = str(getattr(self.ctx, "run_id", "") or "")
+        old_digest = str(artifact.get("manifest_digest") or "")
+        try:
+            restored = rewrite_hidden_suite(
+                config=self.ctx.config, run_dir=self.ctx.run_dir,
+                sandbox=getattr(self.ctx, "sandbox", None), run_id=run_id, spec=spec,
+                contract_hash=str(contract.get("contract_hash") or ""),
+                data=old_data, iteration=iteration,
+                package=str(artifact.get("package") or spec.get("package") or ""),
+                amendment={
+                    "iteration": int(iteration),
+                    "at": datetime.now().astimezone().isoformat(timespec="seconds"),
+                    "kind": "revert",
+                    "reason": str(rationale)[:300],
+                    "old_digest": old_digest,
+                },
+                arbitrations={},
+            )
+        except HiddenSuiteError as exc:
+            self.ctx.events.emit(
+                "hidden_suite_amendment_rejected", agent=self.role_id, node=node_id,
+                iteration=iteration, severity="error",
+                payload={"errors": [str(exc)[:300]], "kind": "revert"})
+            return None
+        self.ctx.events.emit(
+            "hidden_suite_amendment_reverted", agent=self.role_id, node=node_id,
+            iteration=iteration, severity="warning",
+            payload={"new_digest": str(restored.get("manifest_digest") or ""),
+                     "reason": str(rationale)[:300]})
+        return restored
+
     # 结构校验错误键 → 针对性修复指引。只回灌裸错误码时模型不知道「怎么改」，
     # task09-miniledger-04 实测：第 1 轮修好了类结构却引入方法名重复，两轮耗尽整轮作废。
     _REPAIR_HINTS = (
@@ -652,6 +1201,12 @@ class ProductAgent(BaseAgent):
             f"## 上一次输出未通过框架校验（第 {repair_index} 次修复）\n\n"
             f"{listed}\n"
             f"{hint_block}\n\n"
-            "请输出**修正后的完整 JSON**（files 与 cases 全量重写，不要输出差异或省略内容），"
+            "请输出**修正后的完整 JSON**，顶层必须同时包含 `files` 与 `cases` 两个字段"
+            "（`{\"files\":[{\"path\":\"tests/test_hidden_xxx.py\",\"content\":\"完整源码\"}],"
+            "\"cases\":[{\"id\":\"TH-...\",\"fp_id\":\"FP-01\",\"op\":\"...\",\"name\":\"...\","
+            "\"category\":\"functional\",\"call\":\"...\",\"expect\":\"...\","
+            "\"expect_error\":\"\",\"assert_kind\":\"eq\"}]}`）；"
+            "files 与 cases 都要全量重写、不要输出差异或省略内容（上一轮若只输出了 files，"
+            "缺失的 cases 必须按文件中的 test_* 方法列表完整补齐并与方法一一对应）；"
             "逐条消除上述错误；cases 必须覆盖冻结契约中的每一个功能点。"
         )

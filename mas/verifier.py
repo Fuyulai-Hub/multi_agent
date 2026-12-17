@@ -407,6 +407,7 @@ class TestVerifier:
         *,
         case_meta: Optional[Iterable[Dict[str, Any]]] = None,
         suite_files: Optional[Iterable[str]] = None,
+        metadata: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """把当前 ``tests/**/*.py`` 冻结为权威套件。
 
@@ -464,7 +465,7 @@ class TestVerifier:
                     "测试套件元数据与方法不一致（每个 test_* 方法都需要 fp_id 非空、"
                     "category 合法的 cases 元数据）: " + ", ".join(bad[:8])
                     + (f" 等 {len(bad)} 项" if len(bad) > 8 else ""))
-        manifest = _signed({
+        payload = {
             "version": 2,
             "test_file": test_file,
             "files": hashes,
@@ -477,7 +478,13 @@ class TestVerifier:
             "frozen_at": datetime.now().astimezone().isoformat(timespec="seconds"),
             "invalidated": False,
             "invalidation_reason": "",
-        }, self._secret)
+        }
+        # 受限修订/仲裁留痕（docs/60）：仅在调用方显式提供时写入，旧调用生成的清单逐字节不变。
+        if isinstance(metadata, dict):
+            for key, value in metadata.items():
+                if key not in payload:
+                    payload[key] = value
+        manifest = _signed(payload, self._secret)
         self._write_json(self.manifest_path, manifest)
         if self.events is not None:
             self.events.emit(
@@ -513,6 +520,29 @@ class TestVerifier:
                          "note": "冻结后测试文件发生变更，已用冻结副本覆盖；变更未被执行"},
             )
         return changes
+
+    def update_metadata(self, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """合并写入冻结清单的附加元数据（如冲突仲裁结论）并重新签名。
+
+        只允许写附加字段，不得改动测试文件、digest、test_ids、case_meta 等取证字段。
+        """
+        manifest = self.load_manifest()
+        if manifest is None:
+            return None
+        protected = {"files", "digest", "test_ids", "case_meta", "suite_files",
+                     "signature", "signature_alg"}
+        changed = False
+        for key, value in (updates or {}).items():
+            if key in protected:
+                continue
+            if manifest.get(key) != value:
+                manifest[key] = value
+                changed = True
+        if not changed:
+            return manifest
+        manifest["metadata_updated_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
+        self._write_json(self.manifest_path, _signed(manifest, self._secret))
+        return manifest
 
     def invalidate(self, reason: str) -> None:
         """测试套件自身失效（无结果/协议崩溃/测试代码缺陷）时，允许下一轮重新生成。"""

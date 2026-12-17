@@ -281,6 +281,23 @@ runtime:
   # 缺口时回灌缺口清单重生成，仍缺口则测试节点判失败（不冻结），走回退重新生成。
   # docs/59：首轮生成含 SyntaxError，1 次修复不够/方向错；3 = 首次 + 两次修复（含语法修复）。
   test_coverage_max_attempts: 3
+  # 测试套件与契约一致性审计/仲裁（docs/60）：
+  #   可见套件冻结前审计一次（只修被指出与契约矛盾的用例，其余方法 AST 不变）；
+  #   冻结后对尚未仲裁的失败用例逐条判定 impl_defect / test_defect，仅后者做受限修订。
+  # 无 LLM 或 offline Provider 时自动跳过（单测/离线流程 Prompt 与行为不变）。
+  contract_audit:
+    enabled: true
+    max_repairs: 1               # 可见套件：冻结前审计发现问题后最多修订一次
+    # 隐藏套件冻结前审计：审计落在冻结**之后**做一次受限修订（只改被指出的方法，
+    # 其余方法 AST 不变），不再触发整份 8 分钟级重生成（docs/60 实测重生成常缺 cases/漏 FP）；
+    # 修订失败则保留原冻结套件并写入事件，由验收门禁仲裁兜底。
+    pre_freeze_hidden: true
+  test_suite_arbitration:
+    max_rounds_per_node: 1       # 单次 test 节点执行内最多修订重跑一次
+    max_calls: 4                 # 单次运行内仲裁调用上限
+  hidden_contract_arbitration:
+    enabled: true
+    max_calls: 4                 # 单次运行内隐藏套件仲裁调用上限
   # 上下文管理（docs/35）：对齐 Codex 的 truncation + compaction 分层机制。
   # 唯一生效点是 mas/llm.py 的请求组装；未启用或未超限时 fit 原样返回，请求体逐字节不变。
   # 分层：①truncate 单条 tool 结果头尾截断 → ②trim 从最老的「工具往返」整轮丢弃

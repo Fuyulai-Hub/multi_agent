@@ -1190,6 +1190,50 @@ class Leader:
         # 回灌后的最新值判定；放在求值之后会让「隐藏已通过、缺陷已闭环」的轮次
         # 仍按旧快照 open=1 误判失败，白耗一轮回退预算直到强制失败。
         hidden = self._verify_hidden_suite(ctx, snapshot, iteration=task.iteration)
+        # 隐藏用例失败时的契约仲裁与受限修订（docs/60）：隐藏套件只依据冻结契约生成，
+        # 可能夹带与契约矛盾/无契约依据的用例（契约未枚举的词表分值、漏传可选参数 now
+        # 导致必然过期、断言契约未声明的脚本文案等）。先让产品 Agent 以冻结契约为唯一
+        # 事实逐条仲裁：只有确认「测试与契约矛盾/机械错误」的用例才允许受限修订并重新
+        # 冻结（其余测试方法 AST 必须不变）；修订后出现新失败立即回滚修订。
+        if isinstance(hidden, dict) and not hidden.get("passed"):
+            amend_outcome = self._maybe_amend_hidden_suite(
+                ctx, agents, snapshot, hidden, node_id=node.id, iteration=task.iteration)
+            if amend_outcome:
+                hidden_after = self._verify_hidden_suite(
+                    ctx, snapshot, iteration=task.iteration)
+                old_failed = set(amend_outcome.get("old_failed") or [])
+                new_failed = {
+                    str(item.get("test") or "")
+                    for item in ((hidden_after.get("report") or {}).get("failures") or [])
+                    if isinstance(item, dict)
+                }
+                newly_failed = sorted(new_failed - old_failed)
+                if newly_failed:
+                    product_agent = agents.get("product") if isinstance(agents, dict) else None
+                    revert = getattr(product_agent, "restore_hidden_suite", None)
+                    restored = None
+                    if callable(revert):
+                        try:
+                            restored = revert(
+                                node_id=node.id, iteration=task.iteration, snapshot=snapshot,
+                                old_data=amend_outcome.get("old_data") or {},
+                                rationale="修订后出现新失败：" + ", ".join(newly_failed[:5]))
+                        except Exception:  # noqa: BLE001 - 回滚失败保留修订版，不打断门禁
+                            restored = None
+                    if isinstance(restored, dict):
+                        snapshot["hidden_suite"] = restored
+                        ctx.blackboard.publish(
+                            "hidden_suite", restored, producer="leader", node=node.id,
+                            iteration=task.iteration,
+                            summary="隐藏套件修订后出现新失败，已回滚到修订前版本")
+                        ctx.events.emit(
+                            "hidden_suite_amendment_discarded", agent="leader", node=node.id,
+                            iteration=task.iteration, severity="warning",
+                            payload={"newly_failed": newly_failed[:8],
+                                     "note": "修订引入新失败，已回滚隐藏套件修订"})
+                        hidden_after = self._verify_hidden_suite(
+                            ctx, snapshot, iteration=task.iteration)
+                hidden = hidden_after
         if isinstance(hidden.get("report"), dict):
             ctx.blackboard.publish(
                 "hidden_test_report", hidden["report"], producer="leader", node=node.id,
@@ -1718,6 +1762,36 @@ class Leader:
                          "note": "隐藏用例失败已并入缺陷池；tester 回归不自动闭环 source=hidden"},
             )
 
+    def _maybe_amend_hidden_suite(
+        self, ctx: AgentContext, agents: Dict[str, Any], snapshot: Dict[str, Any],
+        hidden: Dict[str, Any], *, node_id: str, iteration: int,
+    ) -> Optional[Dict[str, Any]]:
+        """失败隐藏用例的契约仲裁与受限修订（委托给产品 Agent，产出审计记录）。"""
+        product = agents.get("product") if isinstance(agents, dict) else None
+        amend = getattr(product, "arbitrate_and_amend_hidden", None)
+        if not callable(amend):
+            return None
+        try:
+            outcome = amend(node_id=node_id, iteration=iteration, snapshot=snapshot,
+                            hidden=hidden)
+        except Exception as exc:  # noqa: BLE001 - 仲裁是增益通道，失败不阻断门禁
+            ctx.events.emit(
+                "hidden_contract_arbitration_skipped", agent="leader", node=node_id,
+                iteration=iteration, severity="warning",
+                payload={"reason": f"{type(exc).__name__}: {exc}"})
+            return None
+        if not isinstance(outcome, dict) or not outcome.get("amended"):
+            return None
+        artifact = outcome.get("artifact")
+        if not isinstance(artifact, dict):
+            return None
+        snapshot["hidden_suite"] = artifact
+        ctx.blackboard.publish(
+            "hidden_suite", artifact, producer="leader", node=node_id, iteration=iteration,
+            summary=(f"隐藏套件修订后重新冻结（{len(artifact.get('test_ids') or [])} 条，"
+                     f"digest {str(artifact.get('manifest_digest') or '')[:12]}…）"))
+        return outcome
+
     def _verify_hidden_suite(self, ctx: AgentContext, snapshot: Dict[str, Any], *,
                              iteration: int) -> Dict[str, Any]:
         """门禁侧执行隐藏套件：只认 run 工作区外冻结副本 + 框架 runner 的逐用例记录。
@@ -1868,6 +1942,7 @@ class Leader:
                 for case in (attestation.get("cases") or [])
                 if case.get("status") != "passed"
             ],
+            "amendments": list((artifact or {}).get("amendments") or []),
             "summary_text": (f"隐藏用例 {total}（通过 {total - failed} / 失败 {failed}），"
                              f"功能点覆盖率 {functional_rate}"),
         }
@@ -2115,7 +2190,9 @@ class Leader:
         runner.register_local(
             "web_search", _web_search,
             description=("联网搜索：检索公开网页资料，返回标题/链接/摘要列表。"
-                         "需要最新事实（版本号、法规标准、API 规范等）时先搜再答。"
+                         "只用于需求明确依赖的最新外部事实（版本号、法规标准、API 规范等）；"
+                         "不要用它检索技能名称、方法论模板、提示词写法或本需求自身内容"
+                         "（对需求拆解没有信息收益，实测只浪费一次 70s/25k token 的调用）。"
                          "检索词要短：一次一个概念、用 1~2 个完整术语（如「个人所得税税率表」），"
                          "需要多项事实就多次调用；堆叠并列词或数字会让召回质量明显下降"
                          "（免 Key 通道 2026-10-25 实测：长查询退化成只匹配首词）。"
@@ -2531,11 +2608,19 @@ class Leader:
             test_report = ctx.blackboard.get("test_report") or {}
             negotiation = test_report.get("negotiation") or {}
             if isinstance(negotiation, dict) and negotiation:
+                open_questions = int(negotiation.get("open", 0) or 0)
+                over_cap = int(negotiation.get("over_cap", 0) or 0)
+                tail = "禁止声称全部歧义均已闭环"
+                if over_cap > 0:
+                    tail += f"；over_cap={over_cap} 个问题超出协商上限仍未闭环"
+                if open_questions > 0:
+                    tail += f"；open={open_questions} 个问题仍未闭环"
+                if not over_cap and not open_questions:
+                    tail += "；over_cap=0、open=0（不存在超出上限或未闭环的协商问题）"
                 base += (
-                    "；歧义协商事实：closed={}/{}，open={}，over_cap={}（只按该事实陈述，"
-                    "禁止声称全部歧义均已闭环；over_cap 问题仍未闭环）"
+                    "；歧义协商事实：closed={}/{}，open={}，over_cap={}（只按该事实陈述，{}）"
                 ).format(negotiation.get("closed", 0), negotiation.get("total", 0),
-                         negotiation.get("open", 0), negotiation.get("over_cap", 0))
+                         open_questions, over_cap, tail)
         return base
 
     def _is_rollback(self, source: str, target: str, iterations: Dict[str, int],

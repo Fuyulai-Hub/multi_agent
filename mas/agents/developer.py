@@ -163,9 +163,11 @@ class DeveloperAgent(BaseAgent):
         api_block = self._public_api_block(perception) + self._service_marker_directive(perception)
         if task.node_id not in ("implement", "optimize"):
             return api_block
+        failure_block = self._failing_tests_block(perception) if task.node_id == "optimize" else ""
         if self._edit_tools_enabled(task):
             # 工具模式下源码由模型按需 read_file 取；基线回归证据仍要进 Prompt。
-            return api_block + self._edit_tools_directive() + self._baseline_regression_directive(perception)
+            return (api_block + self._edit_tools_directive() + failure_block
+                    + self._baseline_regression_directive(perception))
         mode = self._mode(perception, task.node_id)
         if mode == "incremental":
             block = self._baseline_source_block(perception)
@@ -174,7 +176,81 @@ class DeveloperAgent(BaseAgent):
         else:
             manifest = perception.found.get("code_manifest") or {}
             block = self._current_source_block(manifest, perception)
-        return api_block + block + self._baseline_regression_directive(perception)
+        return api_block + block + failure_block + self._baseline_regression_directive(perception)
+
+    def _failing_tests_block(self, perception: Perception, *, limit_methods: int = 12,
+                             per_method_chars: int = 1200, total_chars: int = 16000) -> str:
+        """optimize 轮注入可见冻结套件的失败用例源码（只读），帮助定位共同根因。
+
+        docs/60 实测：optimize 只拿到「AssertionError: SESSION_INVALID」这类症状，
+        看不到用例如何取得令牌、如何调用接口；连续 3 轮都没定位到 ``_parse_token``
+        用 ``.`` 切分导致含点域名令牌解析失败的根因。失败方法源码是只读证据，注入
+        后可让研发直接对着断言与输入构造定位实现缺陷；隐藏套件（source=hidden）的
+        方法不在可见冻结套件里，不会出现在此块。
+        """
+        test_report = perception.found.get("test_report") or {}
+        failures = [item for item in (test_report.get("failures") or [])
+                    if isinstance(item, dict) and item.get("test")]
+        if not failures:
+            return ""
+        counts: Dict[str, int] = {}
+        for item in failures:
+            head = str(item.get("message") or "").strip().splitlines()[0][:80] if item.get("message") else ""
+            counts[head] = counts.get(head, 0) + 1
+        top = sorted(counts.items(), key=lambda pair: (-pair[1], pair[0]))[:6]
+        dist = "；".join(f"{text or '(空)'} ×{count}" for text, count in top)
+        test_file = str(test_report.get("test_file") or "")
+        content = ""
+        frozen = getattr(self.ctx, "run_dir", None)
+        if frozen is not None and test_file:
+            candidate = Path(frozen) / "frozen_tests" / test_file
+            try:
+                if candidate.is_file():
+                    content = candidate.read_text(encoding="utf-8")
+            except OSError:
+                content = ""
+        methods: Dict[str, str] = {}
+        if content:
+            try:
+                tree = ast.parse(content)
+                for node in ast.walk(tree):
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        segment = ast.get_source_segment(content, node) or ""
+                        methods[node.name] = segment
+            except SyntaxError:
+                methods = {}
+        seen: set = set()
+        blocks: List[str] = []
+        used = 0
+        for item in failures:
+            ref = str(item.get("test") or "")
+            method = ref.rsplit(".", 1)[-1]
+            if not method or method in seen or method not in methods:
+                continue
+            seen.add(method)
+            if len(blocks) >= limit_methods or used >= total_chars:
+                break
+            source = methods[method][:per_method_chars]
+            snippet = (
+                f"### {ref}（{item.get('fp_id') or ''} / {item.get('category') or ''}）\n"
+                f"失败信息：{str(item.get('message') or '')[:300]}\n"
+                f"```python\n{source}\n```"
+            )
+            if used + len(snippet) > total_chars:
+                break
+            blocks.append(snippet)
+            used += len(snippet)
+        head = (
+            "\n\n## 失败用例源码（冻结可见套件，只读证据）\n"
+            f"失败症状分布：{dist}\n"
+            "下面给出部分失败用例的方法源码与失败信息（只读，**禁止修改测试文件**）。"
+            "请先阅读断言与输入构造、结合当前源码定位共同根因：同一症状的大批失败通常来自"
+            "同一个函数（例如令牌解析/校验、会话签发与验签格式），优先修复共同根因，"
+            "再处理独立缺陷。"
+        )
+        if not blocks:
+            return head if failures else ""
+        return head + "\n\n" + "\n\n".join(blocks)
 
     def _edit_tools_directive(self) -> str:
         """增量编辑通道的 Prompt 指令：工具用法 + 与全量通道的分工。"""
@@ -980,11 +1056,19 @@ class DeveloperAgent(BaseAgent):
         # ③ pkgutil.walk_packages 逐个 import 所有子模块。
         package_name = str(package or "").strip()
         lines = [
-            "import importlib, pathlib, pkgutil, py_compile",
-            "for f in pathlib.Path('.').rglob('*.py'):",
+            "import importlib, pathlib, pkgutil, py_compile, sys",
+            "errors = []",
+            "for f in sorted(pathlib.Path('.').rglob('*.py')):",
             "    if '.mas_verify' in f.parts:",
             "        continue",
-            "    py_compile.compile(str(f), doraise=True)",
+            "    try:",
+            "        py_compile.compile(str(f), doraise=True)",
+            "    except py_compile.PyCompileError as exc:",
+            "        errors.append(f'{f} :: ' + ' | '.join("
+            "str(exc.msg or exc).splitlines()))",
+            "if errors:",
+            "    sys.stderr.write('SYNTAX_ERRORS ' + str(len(errors)) + '\\n' + '\\n'.join(errors) + '\\n')",
+            "    raise SystemExit(2)",
             f"p = importlib.import_module({package_name!r})",
             "[importlib.import_module(m.name) for m in "
             "pkgutil.walk_packages(getattr(p, '__path__', []), p.__name__ + '.')]",
@@ -1334,11 +1418,13 @@ class DeveloperAgent(BaseAgent):
                                       required_api=self._required_public_api(perception),
                                       perception=perception)
         rollback: Dict[str, Any] = {}
+        rollback_reason = ""
         if not self_check.get("ok"):
             # 自检失败 = 本轮改动不可交付。回滚到改动前，避免坏代码流进下一轮测试
             # （实测 optimize #2 自检通过但破坏重导出、下一轮 0/63；这里把「自检拦下」
             # 与「万一没拦下」两种情况都收敛到「不把坏代码交给下游」）。
             rollback = self._restore_snapshot(task)
+            rollback_reason = "self_check_failed"
             self.ctx.events.emit(
                 "fix_rolled_back", agent=self.role_id, node=task.node_id,
                 iteration=task.iteration, severity="error",
@@ -1493,11 +1579,17 @@ class DeveloperAgent(BaseAgent):
                 "previously_failing": len(previously_failing),
                 "newly_broken": newly_broken[:20],
                 "newly_broken_count": len(newly_broken),
+                "net_improved": failed < len(previously_failing),
             }
             # total==0 表示 runner 没产出逐用例记录（通道问题），不能据此判本轮改坏。
-            if total and newly_broken:
+            # 净进展优先（docs/60 实测 optimize#2 把 14 失败修到 8 失败、仅 1 条原本通过的
+            # 用例被改坏 → 旧规则整轮回滚，把 6 条已修好的进度也一起丢掉）。只有当新破坏
+            # 出现且整体失败数没有下降时才回滚；有净进展则保留改动，把新破坏留给下一轮修复。
+            if total and newly_broken and not full_regression["net_improved"]:
                 rollback = self._restore_snapshot(task)
                 rolled_back = bool(rollback.get("restored"))
+                if rolled_back:
+                    rollback_reason = "full_regression_failed"
                 all_ok = False
                 for item in fix_items:
                     # 定向回归的结论是对「已回滚的代码」跑的，不能再算作本轮修复有效。
@@ -1527,10 +1619,15 @@ class DeveloperAgent(BaseAgent):
             "loc": stats.get("total_loc", 0),
             "total_loc": all_stats.get("total_loc", 0),
             "functions": data.get("functions") or previous_manifest.get("functions", []),
-            "fp_mapping": data.get("fp_mapping") or previous_manifest.get("fp_mapping", {}),
+            # 修复轮只输出被改文件时模型常只回传自己改动涉及的部分 FP 映射；直接覆盖会
+            # 把上一轮完整的 fp_mapping 丢掉，审查随即判 18 条 unimplemented_function_point
+            # （run 48f9 实测）。按 FP 合并：上一轮已有映射保留，本轮映射覆盖同键。
+            "fp_mapping": {**(previous_manifest.get("fp_mapping") or {}),
+                           **(data.get("fp_mapping") or {})},
             "self_check": self_check,
             "snapshot": snapshot,
             "rollback": rollback,
+            "rollback_reason": rollback_reason,
             "shape_probe": self._shape_probe(perception.spec, written),
             "mode": "fix",
             "baseline_mode": bool(isinstance(baseline_artifact, dict)
@@ -1549,6 +1646,7 @@ class DeveloperAgent(BaseAgent):
             "self_check": self_check,
             "fix_targets": data.get("fix_targets", []),
             "full_regression": full_regression,
+            "rollback_reason": rollback_reason,
         }
         deferred = [item for item in fix_items if item["regression_ok"] is None]
         verified = [item for item in fix_items if item["regression_ok"] is not None]
@@ -1573,7 +1671,11 @@ class DeveloperAgent(BaseAgent):
             "conclusion": (
                 "没有未关闭缺陷单/测试报告：未修改任何交付代码，无需回归。"
                 if no_work else
-                (("定向回归全部通过"
+                ("全量冻结套件回归出现新破坏，本轮改动已回滚到改动前，未交付修复。"
+                 if rollback_reason == "full_regression_failed" else
+                 "导入自检/契约核对未通过，本轮改动已回滚到改动前，未交付修复。"
+                 if rollback_reason == "self_check_failed" else
+                 ("定向回归全部通过"
                   + (f"；{len(deferred)} 个隐藏用例缺陷待验收门禁复跑确认。" if deferred else "，等待测试 Agent 复测确认。"))
                  if all_ok else "存在回归未通过的缺陷，需继续修复。")
             ),
@@ -1586,10 +1688,15 @@ class DeveloperAgent(BaseAgent):
             "fix_summary": fix_summary,
             "fix_test_report": fix_test_report,
         })
-        result.status = "pass" if all_ok else "fail"
+        result.status = "pass" if (self_check.get("ok") and not rolled_back) else "fail"
         if rolled_back:
-            result.error = ("导入自检/契约核对未通过，已回滚本轮改动："
-                            + str(self_check.get("stderr_tail") or "")[-400:])
+            if rollback_reason == "full_regression_failed":
+                result.error = ("全量冻结套件回归出现新破坏，已回滚本轮改动："
+                                + json.dumps(full_regression.get("newly_broken") or [],
+                                             ensure_ascii=False)[:400])
+            else:
+                result.error = ("导入自检/契约核对未通过，已回滚本轮改动："
+                                + str(self_check.get("stderr_tail") or "")[-400:])
         # 分母只算「研发侧可执行定向回归」的缺陷：隐藏用例缺陷在门禁复跑前没有可判定的
         # 回归结论，计入分母会把「未验证」写成「回归失败」（reconx-core-02 实测 0/5）。
         edit_note = ""
@@ -1597,12 +1704,22 @@ class DeveloperAgent(BaseAgent):
             edits = sum(session.touched.values())
             edit_note = (f"；增量编辑 {len(session.touched)} 个文件共 {edits} 处"
                          + (f"（另有 {len(session.rejected)} 次被拒）" if session.rejected else ""))
+        if rollback_reason == "full_regression_failed":
+            targeted_text = f"研发侧定向回归 {len(fix_items)} 项已因全量回归回滚跳过"
+        else:
+            targeted_text = (f"研发侧定向回归 "
+                             f"{sum(1 for item in verified if item['regression_ok'])}/{len(verified)} 通过"
+                             + (f"，{len(deferred)} 个隐藏缺陷待门禁复跑" if deferred else ""))
+        if rollback_reason == "full_regression_failed":
+            rollback_tail = "；全量冻结套件回归出现新破坏，已回滚本轮改动到改动前"
+        elif rolled_back:
+            rollback_tail = "；本轮改动未通过自检并已回滚到改动前"
+        else:
+            rollback_tail = ""
         result.summary = (
-            f"缺陷修复：处理 {len(fix_items)} 个缺陷（研发侧定向回归 "
-            f"{sum(1 for item in verified if item['regression_ok'])}/{len(verified)} 通过"
-            + (f"，{len(deferred)} 个隐藏缺陷待门禁复跑" if deferred else "")
-            + f"），{self._self_check_label(self_check)}；已产出回归自测报告"
-            + ("；本轮改动未通过自检并已回滚到改动前" if rolled_back else "")
+            f"缺陷修复：处理 {len(fix_items)} 个缺陷（{targeted_text}），"
+            f"{self._self_check_label(self_check)}；已产出回归自测报告"
+            + rollback_tail
             + ("；无缺陷单/测试报告，未修改交付代码" if no_work else "")
             + edit_note
         )

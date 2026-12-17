@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -52,6 +54,35 @@ def install_testkit(sandbox: Any) -> str:
     source = Path(_testkit.__file__).read_text(encoding="utf-8")
     sandbox.write_file(TESTKIT_RELATIVE, source)
     return TESTKIT_RELATIVE
+
+
+def _isolated_workspace(sandbox: Any, target: Path) -> Any:
+    """把交付工作区复制成一份隔离副本，返回指向副本的沙箱视图。
+
+    隐藏套件在门禁现场执行，但部分隐藏用例会驱动交付物写自己的工作区（实测
+    智能安全邮箱的 ``run_acceptance_suite('config/dual_domain.json')`` 会重置并重写
+    ``data/a``、``data/b`` 与 ``tests/results.json``）。这些文件都计入 ``code_hash``：
+    隐藏套件一跑，门禁重算的 ``code_hash`` 就与 attestation / review_report 绑定的值
+    不一致，验收永远卡在 ``code_hash_mismatch`` + ``review_code_hash_stale``（r6f 实测
+    acceptance#3 隐藏 46/46 全过仍连续失败 4 轮）。隐藏套件只做只读验收，不得改写
+    交付树，因此在副本里执行。
+    """
+    source = Path(getattr(sandbox, "root", "") or "").resolve()
+    if not source.is_dir():
+        return sandbox
+    if target.exists():
+        shutil.rmtree(target, ignore_errors=True)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(
+        source, target,
+        ignore=shutil.ignore_patterns(
+            "__pycache__", "*.pyc", "*.pyo", ".mas_verify",
+            ".git", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+        ),
+    )
+    clone = copy.copy(sandbox)
+    clone.root = target.resolve()
+    return clone
 
 
 def _suite_env(sandbox: Any, service_cmd: Optional[List[str]],
@@ -192,14 +223,19 @@ def execute_hidden_suite(
     # 与文件不存在走同一条 fail-closed 分支。
     result_path.write_text("", encoding="utf-8")
 
-    install_runner(sandbox)
-    install_testkit(sandbox)
-    tools_dir = Path(sandbox.root).resolve() / ".mas_verify"
+    # 隐藏套件在隔离副本里执行：不改写交付工作区（否则 code_hash 被测试自身的
+    # 运行时写入打乱，门禁重算必然与 attestation/review 不一致）。
+    iso_root = io_dir / "workspace_copy"
+    run_sandbox = _isolated_workspace(sandbox, iso_root)
+    install_runner(run_sandbox)
+    install_testkit(run_sandbox)
+    tools_dir = Path(run_sandbox.root).resolve() / ".mas_verify"
     container = str(getattr(sandbox, "backend", "local") or "local") == "container"
     if container:
         manifest_arg = f"{CONTAINER_EVIDENCE_DIR}/test_manifest.json"
         out_arg = f"{CONTAINER_EVIDENCE_DIR}/runner_result.json"
         root_arg = CONTAINER_HIDDEN_DIR
+        workdir_arg = "/workspace"
         mounts: Optional[List[tuple]] = [
             (str(io_dir.resolve()), CONTAINER_EVIDENCE_DIR, "rw"),
             (str(frozen_dir), CONTAINER_HIDDEN_DIR, "ro"),
@@ -210,21 +246,23 @@ def execute_hidden_suite(
         manifest_arg = str(manifest_path.resolve())
         out_arg = str(result_path.resolve())
         root_arg = str(frozen_dir)
+        workdir_arg = str(Path(run_sandbox.root).resolve())
         mounts = None
         pythonpath = os.pathsep.join([str(frozen_dir), str(tools_dir),
-                                      str(Path(sandbox.root).resolve())])
+                                      str(Path(run_sandbox.root).resolve())])
         service_log = str((io_dir / "service.log").resolve())
 
     cmd = [
         sandbox.python, RUNNER_RELATIVE,
         "--manifest", manifest_arg,
         "--root", root_arg,
+        "--workdir", workdir_arg,
         "--out", out_arg,
     ]
-    env_extra = _suite_env(sandbox, service_cmd, service_log,
+    env_extra = _suite_env(run_sandbox, service_cmd, service_log,
                            service_cwd="/workspace" if container else "")
     env_extra["PYTHONPATH"] = pythonpath
-    exec_result = sandbox.run(cmd, env_extra=env_extra, extra_mounts=mounts)
+    exec_result = run_sandbox.run(cmd, env_extra=env_extra, extra_mounts=mounts)
 
     parsed: Optional[Dict[str, Any]] = None
     if result_path.exists():

@@ -63,7 +63,20 @@ class _SuiteResult(unittest.TestResult):
     @staticmethod
     def _exc_text(err: Any) -> str:
         try:
-            return "".join(traceback.format_exception_only(err[0], err[1])).strip()
+            summary = "".join(traceback.format_exception_only(err[0], err[1])).strip()
+            # 附上最深栈帧的文件名/行号/源码行（docs/60）：只给异常文本时研发看不到
+            # 失败断言所在行（实测 optimize 连续 4 轮没定位到令牌解析 bug）；附位置后
+            # 可直接对应到测试方法里的具体断言与输入构造。
+            location = ""
+            frames = traceback.extract_tb(err[2]) if len(err) > 2 else []
+            if frames:
+                last = frames[-1]
+                filename = str(last.filename or "").replace("\\", "/").rsplit("/", 1)[-1]
+                line = str(last.line or "").strip()[:160]
+                if filename:
+                    location = f"（位置 {filename}:{int(last.lineno or 0)}" + (
+                        f": {line}" if line else "") + "）"
+            return (summary + location)[:_FAILURE_LIMIT]
         except Exception:  # noqa: BLE001 - 失败摘要绝不能反向拖垮 runner
             return repr(err)
 
@@ -210,6 +223,7 @@ def run_manifest(
     root: str,
     *,
     only: str = "",
+    workdir: str = "",
 ) -> Tuple[Dict[str, Any], int]:
     """执行冻结清单并返回 (结果, exit_code)。
 
@@ -316,6 +330,13 @@ def run_manifest(
 
     # 统一交给 TestSuite.run：setUpClass/tearDownClass、setUpModule/tearDownModule
     # 只在 TestSuite 里生效；逐条 test.run() 会静默跳过类级夹具（假失败）。
+    # 隐藏套件的测试根是冻结副本目录，但用例读取交付物（文档/配置/测试脚本）时
+    # 期望当前目录是交付物根目录（docs/60 实测：os.walk('.') 扫不到交付文档导致
+    # 5 条隐藏用例假失败）。执行阶段切到 --workdir 指定的交付物根目录。
+    if workdir:
+        target = Path(workdir).resolve()
+        if target.is_dir():
+            os.chdir(target)
     suite_result = _SuiteResult()
     interrupted = ""
     if planned:
@@ -398,11 +419,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--root", default=".", help="沙箱工作区根目录（测试 import 根）")
     parser.add_argument("--out", required=True, help="逐用例结果文件（工作区之外）")
     parser.add_argument("--only", default="", help="可选：按 test_id 子串过滤（仅研发定向回归）")
+    parser.add_argument("--workdir", default="",
+                        help="可选：用例执行阶段的工作目录（隐藏套件指交付物根目录）")
     args = parser.parse_args(argv)
 
     out_path = Path(args.out)
     try:
-        result, code = run_manifest(args.manifest, args.root, only=str(args.only or ""))
+        result, code = run_manifest(args.manifest, args.root, only=str(args.only or ""),
+                                    workdir=str(args.workdir or ""))
     except BaseException as exc:  # noqa: BLE001 - runner 自身失败也必须留下可诊断记录
         traceback.print_exc()
         result = {

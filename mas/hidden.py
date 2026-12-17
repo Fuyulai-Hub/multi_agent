@@ -20,13 +20,15 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from .contract import hidden_suite_dir
-from .verifier import TestVerifier, VerificationError, sign_payload
+from .verifier import TestVerifier, VerificationError, sign_payload, verify_signed
 
 __all__ = [
     "HiddenSuiteError",
     "build_generation_prompt",
     "validate_generated_suite",
     "create_hidden_suite",
+    "rewrite_hidden_suite",
+    "record_hidden_arbitrations",
 ]
 
 _CATEGORIES = ("functional", "exception", "boundary")
@@ -85,6 +87,21 @@ _PROTOCOL = """## 输出契约（必须只输出一个 JSON 对象）
    断言前必须先回读契约里主记录的选取规则（如「按 (paid_at, row_no) 升序取第一条」），不得凭直觉。
 10. 反例（期望抛错）用例使用的输入也必须满足契约声明的格式前提（CSV 必需列齐全、字段数一致），
     只把被测的那一处规则破坏掉；否则错误会先在更早的校验处触发，断言注定失败。
+11. 只断言契约**明确写了**的东西：字段名/返回值、错误码、错误优先级、样例给出的具体结果、
+    规则里逐字列出的关键词/标题/分值。契约没有规定的（成功时 error_code 是 null 还是空串——
+    除非样例明写；未枚举的关键词表/权重/分值；未声明的脚本文本内容；未声明的配置字段名；
+    契约未写「优先于」时的错误优先级；内部实现结构）一律不得断言，也不得写进 expect。
+12. 调用必须逐参数核对 `public_api` 的 `signature`：位置参数个数/顺序/类型完全一致；
+    可选参数（如 `now=None`）要么按正确位置传入、要么用关键字传，禁止漏传导致默认值为
+    当前时间而与固定 timestamp 必然超时。
+13. 多个错误可能同时触发时，只有契约 `errors[].when` 明确写了「优先于/先于」才构造
+    双重违规输入；否则每条反例只触发一个错误条件，其余前置校验都必须满足。
+14. 若契约对某条规则自相矛盾或未给出可判定的期望（例如签名声明返回 list 却在 errors
+    里声明 error_code），不要为该点写断言——选该功能点里契约明确规定的行为写 functional
+    用例；其余类别同理。
+15. 运行隐藏用例时当前工作目录是**交付物根目录**（与可见套件一致），交付文档、配置、
+    测试脚本等文件用相对路径（如 `docs/protocol.md`、`tests/`）读取即可；不要硬编码
+    绝对路径或假设 cwd 是隐藏套件目录。
 """
 
 
@@ -483,8 +500,10 @@ def _artifact(
     package: str,
     generation: Dict[str, Any],
     reconciled: Optional[List[Dict[str, str]]] = None,
+    amendments: Optional[List[Dict[str, Any]]] = None,
+    arbitrations: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    return {
+    artifact = {
         "root": str(root),
         "workspace_relative": f"{root.parent.name}/{root.name}",
         "test_file": str(manifest.get("test_file") or ""),
@@ -505,6 +524,11 @@ def _artifact(
             "但未做行覆盖率/变异测试，覆盖口径是功能点绑定。"
         ),
     }
+    if amendments:
+        artifact["amendments"] = list(amendments)
+    if arbitrations:
+        artifact["arbitrations"] = dict(arbitrations)
+    return artifact
 
 
 def create_hidden_suite(
@@ -543,7 +567,9 @@ def create_hidden_suite(
             raise HiddenSuiteError("隐藏套件与当前需求契约不一致（契约冻结后不得更换隐藏套件）")
         return _artifact(root=root, manifest=existing, contract_hash=contract_hash,
                          package=package, generation=meta.get("generation") or generation or {},
-                         reconciled=meta.get("reconciled_methods") or [])
+                         reconciled=meta.get("reconciled_methods") or [],
+                         amendments=meta.get("amendments") or [],
+                         arbitrations=meta.get("arbitrations") or {})
 
     outcome = validate_generated_suite(data, spec)
     if outcome["errors"]:
@@ -597,3 +623,131 @@ def create_hidden_suite(
     return _artifact(root=root, manifest=manifest, contract_hash=contract_hash,
                      package=package, generation=generation or {},
                      reconciled=outcome.get("reconciled") or [])
+
+
+def _hidden_verifier(config: Any, run_dir: Path, sandbox: Any, run_id: str) -> Tuple[Path, TestVerifier]:
+    """构造隐藏套件的验证器（root 在 run 工作区之外，code_root 指向交付沙箱）。"""
+    root = hidden_suite_dir(config.workspace_dir, run_id)
+    sandbox_root = Path(getattr(sandbox, "root", Path(run_dir) / "code"))
+    verifier = TestVerifier(
+        root, root, events=getattr(sandbox, "events", None), config=config, sandbox=sandbox,
+        run_id=run_id, code_root=sandbox_root,
+        attestation_path=Path(run_dir) / "hidden_attestation.json",
+    )
+    return root, verifier
+
+
+def rewrite_hidden_suite(
+    *,
+    config: Any,
+    run_dir: Path,
+    sandbox: Any,
+    run_id: str,
+    spec: Dict[str, Any],
+    contract_hash: str,
+    data: Dict[str, Any],
+    iteration: int,
+    package: str,
+    amendment: Optional[Dict[str, Any]] = None,
+    arbitrations: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """重写并重新冻结隐藏套件（审计修订 / 回滚用），同步更新签名后的 hidden_meta。
+
+    与 ``create_hidden_suite`` 不同：即使清单已存在也按 ``data`` 全量重写
+    ``tests/`` 与冻结副本，并在 meta 中累积 ``amendments`` / ``arbitrations`` 审计记录。
+    """
+    root, verifier = _hidden_verifier(config, Path(run_dir), sandbox, run_id)
+    try:
+        existing = verifier.load_manifest()
+    except VerificationError as exc:
+        raise HiddenSuiteError(f"已存在的隐藏套件冻结清单不可信: {exc}") from exc
+    outcome = validate_generated_suite(data, spec)
+    if outcome["errors"]:
+        raise HiddenSuiteError("隐藏套件结构校验失败: " + "; ".join(outcome["errors"][:8]))
+    meta_path = root / "hidden_meta.json"
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        meta = {}
+    amendments = list(meta.get("amendments") or (existing or {}).get("amendments") or [])
+    if isinstance(amendment, dict) and amendment:
+        amendments.append(dict(amendment))
+    merged_arbs = dict(meta.get("arbitrations") or (existing or {}).get("arbitrations") or {})
+    if isinstance(arbitrations, dict):
+        merged_arbs.update(arbitrations)
+    tests_root = root / "tests"
+    if tests_root.exists():
+        shutil.rmtree(tests_root)
+    for item in outcome["files"]:
+        target = root / item["path"]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(item["content"], encoding="utf-8")
+    test_file = outcome["files"][0]["path"]
+    try:
+        manifest = verifier.freeze(
+            test_file, iteration, case_meta=outcome["cases"],
+            metadata={"amendments": amendments, "arbitrations": merged_arbs},
+        )
+    except VerificationError as exc:
+        raise HiddenSuiteError(f"隐藏套件冻结失败: {exc}") from exc
+    expected_methods = {_method_for(case) for case in outcome["cases"]}
+    bound = {
+        str(test_id).rsplit(".", 1)[-1]
+        for test_id in (manifest.get("case_meta") or {})
+    }
+    missing = sorted(expected_methods - bound)
+    unbound = sorted(
+        str(test_id) for test_id in (manifest.get("test_ids") or [])
+        if str(test_id) not in (manifest.get("case_meta") or {})
+    )
+    if missing or unbound:
+        raise HiddenSuiteError(
+            "隐藏套件方法绑定不完整: 缺 " + (", ".join(missing[:5]) or "无")
+            + "；未绑定元数据的用例 " + (", ".join(unbound[:5]) or "无"))
+    new_meta = {
+        "version": 1,
+        "run_id": str(run_id),
+        "contract_hash": str(contract_hash),
+        "manifest_digest": str(manifest.get("digest") or ""),
+        "package": package,
+        "frozen_at": str(manifest.get("frozen_at") or ""),
+        "generation": dict(meta.get("generation") or {}),
+        "reconciled_methods": list(meta.get("reconciled_methods") or []),
+        "amendments": amendments,
+        "arbitrations": merged_arbs,
+    }
+    signed_meta = sign_payload(new_meta, config=config)
+    meta_path.write_text(
+        json.dumps(signed_meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    return _artifact(
+        root=root, manifest=manifest, contract_hash=contract_hash, package=package,
+        generation=meta.get("generation") or {},
+        reconciled=meta.get("reconciled_methods") or [],
+        amendments=amendments, arbitrations=merged_arbs,
+    )
+
+
+def record_hidden_arbitrations(
+    *, config: Any, run_id: str, updates: Dict[str, Any],
+) -> bool:
+    """把仲裁结论写入已签名的 hidden_meta（不修改测试文件与清单摘要）。"""
+    if not isinstance(updates, dict) or not updates:
+        return False
+    root = hidden_suite_dir(config.workspace_dir, run_id)
+    meta_path = root / "hidden_meta.json"
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(meta, dict) or not verify_signed(meta, config=config):
+        return False
+    arbitrations = dict(meta.get("arbitrations") or {})
+    arbitrations.update(updates)
+    meta["arbitrations"] = arbitrations
+    signed = sign_payload(meta, config=config)
+    try:
+        meta_path.write_text(
+            json.dumps(signed, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError:
+        return False
+    return True

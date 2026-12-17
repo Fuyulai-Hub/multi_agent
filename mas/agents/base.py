@@ -134,6 +134,9 @@ REACT_DIRECTIVE = (
     "2. Action：需要外部信息或执行动作时发起工具调用，可一次发起多个；\n"
     "3. Observation：工具结果回传后据此继续推理，可反复多步；\n"
     "4. 信息足够后不再调用工具，直接按下方交付契约输出最终 JSON。\n"
+    "工具调用必须有明确的信息收益：需求文本/契约已经足够完成拆解与设计时不要调用工具；"
+    "禁止用 web_search 检索技能名、方法论模板、提示词写法或本需求自身内容，"
+    "只在需求明确依赖最新外部事实（版本号/法规标准/外部 API 规范）时才搜索。\n"
     "思考必须写在正文里、每步都写，不要省略；不得在思考中编造工具返回值。"
 )
 
@@ -602,6 +605,60 @@ class BaseAgent:
 
     # ---------------------------------------------------------------- LLM 调用留痕
     TRACE_LIMIT = 400_000  # 单条思考/输出最长落盘字符数（docs/57：12000 会把 12 万字符长输出截残）
+
+    def structured_call(
+        self,
+        task: NodeTask,
+        *,
+        task_kind: str,
+        system: str,
+        user: str,
+        context: Optional[Dict[str, Any]] = None,
+        filename: str = "",
+    ) -> Optional[Generation]:
+        """带留痕的旁路结构化调用（Prompt 落盘 + trace + 实时通道）；失败返回 None。
+
+        用于契约审计 / 冲突仲裁 / 受限修订这类增益调用：调用异常或输出不可解析
+        只记 ``<task_kind>_failed`` 事件并返回 None，由调用方按「未改变原流程」继续。
+        """
+        run_dir = getattr(self.ctx, "run_dir", None)
+        prompt_path: Optional[Path] = None
+        if run_dir is not None and filename:
+            try:
+                prompt_path = Path(run_dir) / "prompts" / filename
+                prompt_path.parent.mkdir(parents=True, exist_ok=True)
+                prompt_path.write_text(
+                    f"<<<SYSTEM>>>\n{system}\n<<<USER>>>\n{user}", encoding="utf-8")
+            except OSError:
+                prompt_path = None
+        bundle = PromptBundle(
+            role=self.role_id, node=task.node_id, task_kind=task_kind,
+            iteration=task.iteration, system=system, user=user,
+            context=dict(context or {}),
+            token_estimate=(len(system) + len(user)) // 3, path=prompt_path,
+        )
+        try:
+            self._begin_live(task, task_kind=task_kind)
+            generation = self.ctx.llm.generate(task_kind, bundle, dict(context or {}))
+        except Exception as exc:  # noqa: BLE001 - 增益通道失败不得打断节点
+            self.ctx.events.emit(
+                f"{task_kind}_failed", agent=self.role_id, node=task.node_id,
+                iteration=task.iteration, severity="warning",
+                payload={"error": f"{type(exc).__name__}: {exc}"},
+            )
+            return None
+        self._trace_llm(task, bundle, generation,
+                        error=str(getattr(generation, "error", "") or ""), task_kind=task_kind)
+        if getattr(generation, "error", "") or not isinstance(
+                getattr(generation, "data", None), dict):
+            self.ctx.events.emit(
+                f"{task_kind}_failed", agent=self.role_id, node=task.node_id,
+                iteration=task.iteration, severity="warning",
+                payload={"error": str(
+                    getattr(generation, "error", "") or "输出不是可解析的 JSON")[:300]},
+            )
+            return None
+        return generation
 
     def _trace_llm(
         self,
