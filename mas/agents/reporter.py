@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 from datetime import datetime
 from typing import Any, Dict, List
@@ -14,6 +15,31 @@ from ..skills import load_skill, save_skill, validate_skill
 from .base import BaseAgent, Perception
 
 __all__ = ["ReporterAgent"]
+
+#: 模型把 markdown 字段写成「正文在别处」的占位句时的特征（2026-12-17 实测）。
+#: 典型形态：「完整验收报告见本报告 Markdown 正文；最终结论为 reject。」——正文其实在
+#: 代码围栏**外面**，只是 JSON 块里塞了一句指路的话。
+_PLACEHOLDER_MARKERS = ("见本报告", "见同文档", "见上文", "见正文", "详见", "略", "同上", "...")
+
+
+def prose_outside_fence(text: str) -> str:
+    """取模型输出里代码围栏之外的正文（围栏内是交付契约 JSON）。"""
+    body = str(text or "")
+    if "```" not in body:
+        return body.strip()
+    parts = re.split(r"```[a-zA-Z]*\n?", body)
+    outside = [part for index, part in enumerate(parts) if index % 2 == 0]
+    return "\n".join(part for part in outside if part.strip()).strip()
+
+
+def looks_like_placeholder(markdown: str) -> bool:
+    """markdown 字段是否只是「正文在别处」的占位句。"""
+    text = str(markdown or "").strip()
+    if not text:
+        return True
+    if len(text) > 200:
+        return False
+    return any(marker in text for marker in _PLACEHOLDER_MARKERS)
 
 
 class ReporterAgent(BaseAgent):
@@ -52,6 +78,19 @@ class ReporterAgent(BaseAgent):
         data = generation.data or {}
         markdown = str(data.get("markdown", ""))
         json_summary = dict(data.get("json") or {})
+        # 模型把正文写在代码围栏之外、JSON 里的 markdown 只填了一句「正文见别处」时，
+        # 落盘报告只剩 262 字节（2026-12-17 实测，docs/58）。按围栏外正文回退。
+        if looks_like_placeholder(markdown):
+            prose = prose_outside_fence(getattr(generation, "text", "") or "")
+            if len(prose) > len(markdown.strip()):
+                markdown = prose
+                self.ctx.events.emit(
+                    "report_markdown_recovered", agent=self.role_id, node=task.node_id,
+                    iteration=task.iteration, severity="warning",
+                    payload={"recovered_chars": len(prose),
+                             "note": ("交付契约的 markdown 字段是占位句，已回退到代码围栏之外的"
+                                      "正文（模型把完整报告写在了 JSON 块外面）")},
+                )
         if not markdown:
             result.status, result.error = "fail", "报告生成失败：无内容"
             result.summary = result.error

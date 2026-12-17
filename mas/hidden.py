@@ -64,7 +64,10 @@ _PROTOCOL = """## 输出契约（必须只输出一个 JSON 对象）
 
 规则：
 1. 只写 ``tests/`` 下的 ``.py`` 文件；这是框架落盘点，写入 run 工作区之外。
-2. 只能使用 Python 标准库与契约声明的交付包（``from {package} import ...``）；测试文件只定义
+2. 只能使用 Python 标准库与契约 `public_api` 声明的公开接口：`module` 为顶层包时写
+   ``from {package} import symbol``，为子模块时写 ``from <module> import symbol``；
+   **禁止自造 public_api 之外的模块/函数/类/常量，禁止猜测参数个数或关键字参数**；
+   若 public_api 为空才允许按契约正文直接给出的接口名。测试文件只定义
    unittest 用例类与 ``test_*`` 方法，禁止 ``main``、结果标记、结果文件或读取实现源码。
 3. 方法名必须是 ``test_{category}_{op}_{name}``，其中 ``op``/``name`` 只含 ASCII
    字母、数字、下划线，且全局唯一；``cases`` 元数据必须与方法名一一对应。
@@ -104,6 +107,7 @@ def build_generation_prompt(
         "constraints": spec.get("constraints", []),
         "acceptance_criteria": spec.get("acceptance_criteria", []),
         "function_points": spec.get("function_points", []),
+        "public_api": spec.get("public_api", []),
         "out_of_scope": spec.get("out_of_scope", []),
     }
     user = (
@@ -262,6 +266,64 @@ def _reconcile_method_names(
     return renamed
 
 
+def _public_api_allowed(spec: Dict[str, Any]) -> Optional[Dict[str, set]]:
+    """public_api 冻结清单 → {module: {symbol}}；未声明时返回 None（不做限制）。"""
+    raw = spec.get("public_api") if isinstance(spec, dict) else None
+    if not isinstance(raw, list) or not raw:
+        return None
+    allowed: Dict[str, set] = {}
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        module = str(item.get("module") or "").strip()
+        symbol = str(item.get("symbol") or "").strip()
+        if module and symbol:
+            allowed.setdefault(module, set()).add(symbol)
+    return allowed or None
+
+
+def _check_public_api_imports(files: List[Dict[str, str]], spec: Dict[str, Any]) -> List[str]:
+    """隐藏套件只能 import public_api 清单内的符号（防止模型自造接口名）。"""
+    allowed = _public_api_allowed(spec)
+    package = str((spec or {}).get("package") or "").strip()
+    if not allowed or not package:
+        return []
+    errors: List[str] = []
+    for item in files:
+        try:
+            tree = ast.parse(item.get("content") or "")
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ImportFrom) or node.level:
+                continue
+            module = str(node.module or "")
+            if module != package and not module.startswith(package + "."):
+                continue
+            if module == package:
+                everybody = allowed.get(package, set())
+            elif module in allowed:
+                everybody = allowed.get(module, set())
+            else:
+                errors.append(f"hidden_import_module_not_in_public_api:{module}")
+                continue
+            for alias in node.names:
+                name = str(alias.name or "")
+                if name == "*":
+                    continue
+                if name not in everybody:
+                    label = name if module == package else f"{module}.{name}"
+                    errors.append(f"hidden_import_not_in_public_api:{label}")
+    # 去重保持顺序
+    seen = set()
+    unique = []
+    for err in errors:
+        if err not in seen:
+            seen.add(err)
+            unique.append(err)
+    return unique
+
+
 def validate_generated_suite(
     data: Dict[str, Any],
     spec: Dict[str, Any],
@@ -271,6 +333,7 @@ def validate_generated_suite(
     data = data if isinstance(data, dict) else {}
     files, file_errors = _normalize_files(data.get("files"))
     errors.extend(file_errors)
+    errors.extend(_check_public_api_imports(files, spec))
 
     fps = {
         str(item.get("id")): item

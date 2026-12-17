@@ -8,7 +8,23 @@ from typing import Any, Callable, Dict, List, Optional
 
 from .config import Criterion, NodeConfig
 
-__all__ = ["NodeTask", "AgentResult", "AgentContext"]
+__all__ = ["NodeTask", "AgentResult", "AgentContext", "clip_symptom"]
+
+
+def clip_symptom(text: Any, limit: int = 2000) -> str:
+    """缺陷症状留痕：保留头 + 尾（traceback 的异常类型/末行在尾部）。
+
+    原实现截断到 200 字符，把真正的 SyntaxError/ModuleNotFoundError 切掉，修复轮只能
+    凭猜测定位（docs/57 实测 57 条缺陷症状全部停在 runner.py 调用栈中间）。短文本原样返回。
+    """
+    value = str(text or "")
+    if limit <= 0 or len(value) <= limit:
+        return value
+    head = min(500, max(0, limit // 3))
+    tail = max(0, limit - head - 40)
+    omitted = len(value) - head - tail
+    marker = f"\n…（省略中间 {omitted} 字符）…\n"
+    return value[:head] + marker + (value[-tail:] if tail > 0 else "")
 
 
 @dataclass

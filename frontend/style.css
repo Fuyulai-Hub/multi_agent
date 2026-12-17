@@ -477,7 +477,9 @@ button.danger-btn:disabled { opacity: .55; cursor: not-allowed; border-color: va
   margin-bottom: 22px;
 }
 .chat-hint { font-size: 11.5px; color: var(--muted); }
-.chat-messages { display: flex; flex-direction: column; gap: 12px; max-height: 300px; overflow-y: auto; }
+/* 对话区要给实时输出留出空间：一次模型调用的思考链+正文动辄几十行，
+   300px 的高度只能看到标题行。展开的块内部自带滚动，外层给足高度即可。 */
+.chat-messages { display: flex; flex-direction: column; gap: 12px; max-height: 560px; overflow-y: auto; }
 .msg { display: flex; flex-direction: column; gap: 4px; animation: pop .18s ease; }
 .msg.user { align-items: flex-end; }
 .msg.run-msg { align-items: flex-start; }
@@ -491,14 +493,97 @@ button.danger-btn:disabled { opacity: .55; cursor: not-allowed; border-color: va
   white-space: pre-wrap;
   word-break: break-word;
 }
+/* 运行气泡装的是实时输出而非聊天文本：放开宽度，否则长 JSON 会被挤成一列 */
+.msg.run-msg .bubble { max-width: 100%; width: 100%; }
 .msg.user .bubble { background: rgba(88, 166, 255, .14); border-color: rgba(88, 166, 255, .45); }
 .msg.run-msg .bubble { background: var(--panel-2); cursor: pointer; }
 .msg.run-msg .bubble:hover { border-color: var(--accent); }
 .msg-time { font-size: 11px; color: var(--muted); }
 .msg-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; flex-wrap: wrap; }
 .msg-head code { font-family: Consolas, monospace; font-size: 11.5px; color: var(--muted); }
+/* 刷新后接回的运行：没有用户原文，用运行标题 + 「已接回」标注说明来源 */
+.msg-title { font-size: 13px; line-height: 1.6; margin-bottom: 6px; }
+.msg-restored {
+  font-size: 11px; color: var(--muted); border: 1px dashed var(--border);
+  border-radius: 999px; padding: 1px 8px;
+}
 .msg-meta { font-size: 12px; color: var(--muted); }
 .msg-link { margin-top: 6px; font-size: 12px; color: var(--accent); }
+/* 气泡底部的操作条：「展开全部 / 收起全部」+ 跳转详情（按钮化后不再靠整块点击跳转） */
+.msg-actions, .live-tools { display: flex; align-items: center; gap: 10px; margin-top: 8px; flex-wrap: wrap; }
+.live-tools { margin-top: 6px; }
+.live-toggle, .msg-actions .msg-link {
+  background: transparent; border: 1px solid var(--border); border-radius: 6px;
+  padding: 3px 10px; font-size: 12px; cursor: pointer; font-family: inherit;
+}
+.live-toggle { color: var(--muted); }
+.live-toggle:hover { color: var(--text); border-color: var(--accent); }
+.msg-actions .msg-link { color: var(--accent); border-color: rgba(88, 166, 255, .35); }
+.msg-actions .msg-link:hover { background: rgba(88, 166, 255, .1); }
+
+/* 模型实时输出：一次调用一个可折叠块，默认收起（生成中自动展开），点击标题行切换 */
+.live-stream { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
+.live-stream[hidden] { display: none; }
+.live-call {
+  background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+  overflow: hidden;
+}
+.live-call[data-status="streaming"] { border-color: rgba(88, 166, 255, .45); }
+.live-call summary {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 7px 10px; cursor: pointer; font-size: 12px; list-style: none;
+  user-select: none;
+}
+.live-call summary::-webkit-details-marker { display: none; }
+.live-call summary::before {
+  content: "▸"; color: var(--muted); font-size: 11px; transition: transform .15s;
+}
+.live-call[open] summary::before { transform: rotate(90deg); }
+.live-call summary:hover { background: rgba(88, 166, 255, .06); }
+.live-dot {
+  width: 7px; height: 7px; border-radius: 50%; background: var(--muted); flex: none;
+}
+.live-call[data-status="streaming"] .live-dot {
+  background: var(--accent); animation: blink 1s ease-in-out infinite;
+}
+.live-call[data-status="ok"] .live-dot { background: var(--green); }
+.live-call[data-status="error"] .live-dot { background: var(--red); }
+.live-who { color: var(--purple); font-family: Consolas, monospace; }
+.live-badge { flex: none; }
+.live-meta {
+  margin-left: auto; color: var(--muted); font-size: 11px;
+  max-width: 46%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.live-body {
+  padding: 0 10px 10px; display: flex; flex-direction: column; gap: 8px;
+  max-height: 320px; overflow-y: auto;
+}
+.live-section h5 {
+  font-size: 11px; color: var(--muted); font-weight: 600; margin: 6px 0 4px;
+  letter-spacing: .5px;
+}
+.live-section[hidden] { display: none; }
+.live-section pre {
+  background: var(--panel); border: 1px solid var(--border); border-radius: 6px;
+  padding: 8px 10px; margin: 0; font-size: 12px; line-height: 1.6;
+  max-height: 180px; overflow: auto;
+  white-space: pre-wrap; word-break: break-word;
+  font-family: Consolas, "Microsoft YaHei", monospace;
+}
+/* 流式输出里的光标：只在「正在生成」的正文末尾闪，提示还没写完 */
+.live-call[data-status="streaming"] .live-output pre::after {
+  content: "▍"; color: var(--accent); animation: blink .9s steps(2) infinite;
+}
+.live-clip {
+  display: block; font-size: 11px; color: var(--orange); margin-top: 4px;
+}
+.live-clip[hidden] { display: none; }
+.live-error {
+  background: rgba(248, 81, 73, .1); border: 1px solid rgba(248, 81, 73, .35);
+  border-radius: 6px; padding: 6px 10px; font-size: 11.5px; color: var(--red);
+  white-space: pre-wrap; word-break: break-word;
+}
+.live-error[hidden] { display: none; }
 
 /* 对话附图：composer 缩略图托盘 + 消息气泡内图片 */
 .image-tray { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 12px; }

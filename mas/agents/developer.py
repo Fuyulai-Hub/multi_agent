@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
+import json
+import re
+import shutil
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from ..intent import probe_delivery_shape, resolve_delivery_shape
 from ..llm import Generation
@@ -104,13 +108,64 @@ class DeveloperAgent(BaseAgent):
         return view
 
     # ---------------------------------------------------------------- 返工上下文
+    def _public_api_block(self, perception: Perception) -> str:
+        """冻结公开接口清单（requirement_spec.public_api）→ 研发 Prompt 强约束段。"""
+        spec = perception.spec if isinstance(perception.spec, dict) else {}
+        api = spec.get("public_api")
+        if not isinstance(api, list) or not api:
+            return ""
+        return (
+            "\n\n## 公开接口契约（冻结，必须逐字实现）\n"
+            "以下 `requirement_spec.public_api` 是唯一公开接口清单：每个 symbol 必须按 `module` 落位、"
+            "按 `signature` 的参数顺序/个数/返回语义实现；`module` 为顶层包时 `__init__.py` 必须重导出该 symbol"
+            "（且不得让同名函数遮蔽同名子模块）；不得改名、改参数个数或缩水成空壳文件。\n"
+            "- 清单里的 `returns` 是返回对象**全部可读字段名**：`tests/` 按这些字段名断言，"
+            "少一个字段、用别名（如 `recipient` 代替 `recipients`）都会让对应用例永远失败。\n"
+            "- 清单里的 `methods` 是测试会调用的方法名与签名：方法名与参数个数必须逐字一致。\n"
+            "- 清单里的 `errors` 是全部错误码字符串与判定优先级：多个错误同时成立时按 `when` 里写的顺序判定。\n"
+            "- 清单里的令牌/凭据参数按 `purpose`/`errors` 写明的**格式**实现，不得自定格式。\n"
+            "```json\n" + json.dumps(api, ensure_ascii=False, indent=1) + "\n```"
+        )
+
+    def _service_marker_directive(self, perception: Perception) -> str:
+        """full_stack 形态下要求交付入口打印 MAS_UI_PORT（实现侧此前完全没提这条）。
+
+        2026-12-17 实测：实现按测试协议写了 `python -m secure_mail --config …`，但没有打印
+        `MAS_UI_PORT=<port>`，框架的 testkit 与 UI probe 都只能等超时（两轮 UI probe 卡死、
+        人工杀进程才继续）。这条约束此前只写在**测试 Agent** 的 Prompt 里，而打印标记的
+        是**实现**，角色错配。
+        """
+        spec = perception.spec if isinstance(perception.spec, dict) else {}
+        shape, _, _ = resolve_delivery_shape(spec)
+        if not str(shape or "").startswith("full_stack_"):
+            return ""
+        return (
+            "\n\n## 服务启动契约（框架硬要求，full_stack 形态）\n"
+            "- 交付物必须能被**一条命令**启动：优先包 `__main__.py`（`python -m <包名>`），"
+            "其次仓库根的 `serve.py` / `server.py` / `app.py`。\n"
+            "- 监听端口必须绑 **0**（由 OS 分配），拿到实际端口后**在 stdout 打印一行**"
+            "`MAS_UI_PORT=<实际端口>`（必须 flush），随后持续服务直到被外部终止。\n"
+            "- 框架的测试套件与 UI 证据采集都靠这一行回读端口：没有这一行，整轮测试与 "
+            "UI 证据全部按「服务启动超时」判失败。\n"
+            "- 监听只能写在 `if __name__ == \"__main__\":` 或显式 start() 函数里，"
+            "模块级不得 `serve_forever()`（框架会对 `import 包` 做导入自检）。"
+        )
+
     def prompt_extra_directive(self, task: NodeTask, perception: Perception) -> str:
         """返工/修复轮把当前交付源码带进 Prompt（默认关闭时 Prompt 不变）。
 
         只对 implement / optimize 的非首轮生效：首轮没有既有代码，不该注入。
+
+        增量编辑通道（runtime.edit_tools.enabled）下改为注入**工具用法**而非源码正文：
+        源码由模型自己用 read_file 读，Prompt 不再预塞 6 万字符（省下的输入预算留给
+        思考与输出）；改动用 edit_file 落盘，整份重写的通道仍然保留作为兜底。
         """
+        api_block = self._public_api_block(perception) + self._service_marker_directive(perception)
         if task.node_id not in ("implement", "optimize"):
-            return ""
+            return api_block
+        if self._edit_tools_enabled(task):
+            # 工具模式下源码由模型按需 read_file 取；基线回归证据仍要进 Prompt。
+            return api_block + self._edit_tools_directive() + self._baseline_regression_directive(perception)
         mode = self._mode(perception, task.node_id)
         if mode == "incremental":
             block = self._baseline_source_block(perception)
@@ -118,8 +173,25 @@ class DeveloperAgent(BaseAgent):
             block = ""
         else:
             manifest = perception.found.get("code_manifest") or {}
-            block = self._current_source_block(manifest)
-        return block + self._baseline_regression_directive(perception)
+            block = self._current_source_block(manifest, perception)
+        return api_block + block + self._baseline_regression_directive(perception)
+
+    def _edit_tools_directive(self) -> str:
+        """增量编辑通道的 Prompt 指令：工具用法 + 与全量通道的分工。"""
+        return (
+            "\n\n## 增量编辑通道（本轮可用 edit_file）\n"
+            "- 先用 `read_file` 读要改的文件，确认当前内容；不要凭记忆猜片段。\n"
+            "- 用 `edit_file(path, old_string, new_string)` 做精确替换：`old_string` 必须"
+            "与当前内容逐字一致（含缩进与换行）且在文件里**只出现一次**；0 次或多次匹配"
+            "都会被拒绝并告知原因，此时文件不变，按提示补上下文或重新 read_file 再试。\n"
+            "- **只改必要的几处**，不要整份重写文件——把已通过用例的行为改坏是本轮最大的"
+            "风险。改完一个文件可以继续改下一个，直到缺陷闭环。\n"
+            "- 需要**新建**文件时 edit_file 不适用（它只能改已存在文件）：把完整内容放进"
+            "交付契约的 `files` 字段，框架会照常写盘。\n"
+            "- 改完后按交付契约输出最终 JSON：`files` 可以留空数组（框架从沙箱真实状态收集"
+            "文件清单），把 `fix_targets` / `fix_strategies` / `notes` 写清楚。\n"
+            "- 受保护文件（基线测试）禁止修改：edit_file 会拒绝，改实现让旧行为恢复。"
+        )
 
     def _baseline_regression_directive(self, perception: Perception) -> str:
         """把「旧测试挂了」的确定性证据直接放进研发 Prompt，而不是只靠泛化的回退原因。"""
@@ -156,7 +228,105 @@ class DeveloperAgent(BaseAgent):
             text = (f"被测包（框架按基线识别）：`{baseline_artifact['package']}`。\n\n" + text)
         return text
 
-    def _current_source_block(self, manifest: Dict[str, Any]) -> str:
+    #: 源码注入的**文本**后缀白名单：其余（.bin/.db/.pyc/图片等）一律不下发。
+    #: 2026-12-17 实测：optimize #2 的预算被 `.secure_mail_data/*.bin` 与 `mail.db`
+    #: 这类二进制占位吃掉，真正要改的 core.py 反而被截断。
+    _SOURCE_SUFFIXES = (
+        ".py", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".vue", ".svelte",
+        ".html", ".htm", ".css", ".json", ".yaml", ".yml", ".toml", ".md", ".sql",
+        ".sh", ".txt", ".cfg", ".ini", ".c", ".h", ".cpp", ".hpp", ".go", ".rs",
+        ".java", ".rb", ".php",
+    )
+
+    @classmethod
+    def _is_source_file(cls, name: str) -> bool:
+        """该文件是否值得进 Prompt：文本源码/配置，排除测试文件与二进制数据。"""
+        path = str(name or "").replace("\\", "/").lower()
+        if not path or cls._is_test_file(path):
+            return False
+        if "/__pycache__/" in "/" + path or path.startswith(".mas_verify/"):
+            return False
+        if path.startswith(".") or "/." in path:          # 隐藏目录（.secure_mail_data 等）
+            return False
+        return path.endswith(cls._SOURCE_SUFFIXES)
+
+    @staticmethod
+    def _extract_symbol_source(content: str, symbols: Iterable[str], budget: int) -> str:
+        """从 Python 源码里按 AST 抽出指定顶层符号的完整定义（各自带上下文行）。
+
+        用于「文件超预算被截断、但要改的函数在截断点之后」的情形：2026-12-17 实测
+        core.py 81083 字符、预算 24000，截断点落在第 643 行，而 login/recall_mail/
+        quick_action/quick_reply/verify_recall/image_smart_tag 全部在第 691 行之后——
+        研发看不到自己要改的函数，只能新建 fixes.py 用 monkeypatch 覆盖，引入 16 条回归。
+
+        预算不够装下全部符号时按**调用方给的优先级**取舍（缺陷单的 op 排最前），
+        不按行号：按行号会让文件末尾的函数（本次恰好是要改的那几个）最先被丢掉。
+        """
+        order = [str(name) for name in symbols if str(name)]
+        wanted = set(order)
+        if not wanted or budget <= 0:
+            return ""
+        try:
+            tree = ast.parse(content)
+        except SyntaxError:
+            return ""
+        lines = content.splitlines()
+        spans: Dict[str, Tuple[int, int]] = {}
+        for node in tree.body:
+            name = getattr(node, "name", None)
+            if not name or name not in wanted:
+                continue
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            start = max(1, int(getattr(node, "lineno", 1)) - 2)
+            end = int(getattr(node, "end_lineno", start) or start) + 1
+            spans[str(name)] = (start, min(end, len(lines)))
+        if not spans:
+            return ""
+        chunks: List[str] = []
+        used = 0
+        for name in order:
+            if name not in spans:
+                continue
+            start, end = spans[name]
+            text = "\n".join(lines[start - 1:end])
+            if used + len(text) > budget:
+                text = text[: max(0, budget - used)]
+            if not text.strip():
+                continue
+            chunks.append(f"# ---- {name}（第 {start}-{end} 行，完整定义）----\n{text}")
+            used += len(text)
+            if used >= budget:
+                break
+        return "\n\n".join(chunks)
+
+    def _relevant_symbols(self, perception: Perception, manifest: Dict[str, Any]) -> List[str]:
+        """本轮修复真正要动的符号名：缺陷单 op + 契约 public_api symbol + 方案 target。"""
+        symbols: List[str] = []
+        bugs = perception.found.get("bug_reports") or {}
+        for item in (bugs.get("items") or []):
+            if isinstance(item, dict) and item.get("status") == "open":
+                op = str(item.get("op") or "").strip()
+                if op and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", op):
+                    symbols.append(op)
+        spec = perception.spec if isinstance(perception.spec, dict) else {}
+        for item in (spec.get("public_api") or []):
+            if isinstance(item, dict) and item.get("symbol"):
+                symbols.append(str(item["symbol"]))
+        design = perception.found.get("solution_design") or {}
+        for item in (design.get("requirement_coverage") or []):
+            if isinstance(item, dict):
+                target = str(item.get("target") or "")
+                if "::" in target:
+                    symbols.append(target.rsplit("::", 1)[-1].strip())
+        for value in (manifest.get("fp_mapping") or {}).values():
+            text = str(value or "")
+            if "::" in text:
+                symbols.append(text.rsplit("::", 1)[-1].strip())
+        return list(dict.fromkeys(s for s in symbols if s))
+
+    def _current_source_block(self, manifest: Dict[str, Any],
+                              perception: Optional[Perception] = None) -> str:
         runtime = dict(getattr(getattr(self.ctx, "config", None), "runtime", {}) or {})
         per_file = int(runtime.get("fix_source_per_file_chars", 24000) or 0)
         total_cap = int(runtime.get("fix_source_total_chars", 60000) or 0)
@@ -164,12 +334,24 @@ class DeveloperAgent(BaseAgent):
         if not sandbox or per_file <= 0 or total_cap <= 0:
             return ""
         names: List[str] = []
-        for item in manifest.get("files") or []:
+        skipped: List[str] = []
+        for item in (manifest.get("all_files") or manifest.get("files") or []):
             name = str(item.get("path") if isinstance(item, dict) else item or "")
-            if name and not self._is_test_file(name):
-                names.append(name)
+            if not name:
+                continue
+            if self._is_test_file(name):
+                continue
+            if not self._is_source_file(name):
+                skipped.append(name)
+                continue
+            names.append(name)
         if not names:
             return ""
+        symbols = self._relevant_symbols(perception, manifest) if perception is not None else []
+        # 抽符号的预算与「文件头」预算分开记账：focus 预算不足时文件头会被挤掉，
+        # 而文件头（import / 常量 / 数据结构）往往决定改动能否自洽。
+        focus_total = max(int(total_cap * 0.45), 0)
+        focus_used = 0
         blocks: List[str] = []
         used = 0
         omitted: List[str] = []
@@ -186,25 +368,41 @@ class DeveloperAgent(BaseAgent):
             if not content.strip():
                 continue
             budget = min(per_file, total_cap - used)
+            body = content
             if len(content) > budget:
-                content = content[:budget] + "\n# ...（源码在此截断，剩余内容未下发）"
+                focus = ""
+                if name.endswith(".py") and symbols and focus_total - focus_used > 0:
+                    focus = self._extract_symbol_source(
+                        content, symbols, min(focus_total - focus_used, per_file))
+                    focus_used += len(focus)
+                head_budget = max(budget - len(focus), budget // 3)
+                body = content[:head_budget] + "\n# ...（源码在此截断，剩余内容未下发）"
+                if focus:
+                    body += ("\n\n# ==== 以下为本轮要修改的符号完整定义（位于截断点之后）====\n"
+                             + focus)
                 truncated.append(name)
-            used += len(content)
+            used += len(body)
             lang = "python" if name.endswith(".py") else ""
-            blocks.append(f"### {name}\n```{lang}\n{content.rstrip()}\n```")
+            blocks.append(f"### {name}\n```{lang}\n{body.rstrip()}\n```")
         if not blocks:
             return ""
         head = (
             "## 当前交付源码（修改基线）\n"
             "以下是沙箱里**现存的**交付文件内容，请在此基础上做最小改动；"
             "只输出需要改动的文件，未改动的文件保持原样（框架不会回滚或重写它们）。"
-            "不要为了修复一个缺陷而整份重写无关文件，已有测试通过的行为必须保留。"
+            "不要为了修复一个缺陷而整份重写无关文件，已有测试通过的行为必须保留。\n"
+            "**禁止**新建模块重新实现或 monkeypatch 覆盖契约里的公开符号（"
+            "`setattr(其他模块, 公开符号, 新实现)` 这类补丁层会让跨模块状态不一致，"
+            "实测一次引入 16 条回归）；要改公开函数就在它原本所在的模块里直接改。"
         )
         tail = []
         if truncated:
             tail.append("已截断：" + ", ".join(truncated))
         if omitted:
             tail.append("未下发（超预算或不可读）：" + ", ".join(omitted))
+        if skipped:
+            tail.append("已跳过非源码文件（数据/二进制）：" + ", ".join(skipped[:8])
+                        + ("…" if len(skipped) > 8 else ""))
         if tail:
             head += "\n（" + "；".join(tail) + "）"
         return head + "\n\n" + "\n\n".join(blocks)
@@ -303,6 +501,21 @@ class DeveloperAgent(BaseAgent):
         result.artifacts["change_set"] = changes
         return changes
 
+    def _all_deliverable_files(self) -> List[str]:
+        """沙箱内当前全部交付文件（排除框架私有目录与字节码缓存）。"""
+        lister = getattr(self.ctx.sandbox, "list_files", None)
+        if not callable(lister):
+            return []
+        result: List[str] = []
+        for item in lister() or []:
+            path = str(item).replace("\\", "/")
+            if path.startswith(".mas_verify/") or "/__pycache__/" in "/" + path:
+                continue
+            if path.endswith(".pyc") or path.endswith(".pyo"):
+                continue
+            result.append(path)
+        return sorted(result)
+
     def _write_files(self, files: List[Dict[str, Any]], task: NodeTask, result: AgentResult) -> List[str]:
         written = []
         for file_item in files or []:
@@ -310,6 +523,42 @@ class DeveloperAgent(BaseAgent):
             written.append(str(file_item["path"]))
             self.evidence(result, "file", path=str(file_item["path"]), chars=len(str(file_item["content"])))
         return written
+
+    # ---------------------------------------------------------------- 增量编辑通道
+    def _edit_session(self):
+        """当前 ToolRunner 上的 edit 会话（未装配 edit 工具时为 None）。"""
+        runner = getattr(self.ctx, "tools", None)
+        return getattr(runner, "edit_session", None) if runner is not None else None
+
+    def _merge_touched(self, written: List[str], task: NodeTask, result: AgentResult) -> List[str]:
+        """把 edit_file 的宿主落盘事实并入本轮文件清单。
+
+        契约 ``files`` 与 ``edit_file`` 是两条并存通道：契约文件在生成结束后由框架写盘，
+        编辑在生成过程中已经落盘。这里取并集（去重、排序），使 ``code_manifest.files``
+        反映沙箱真实状态而不是模型自报——模型在 edit 轮交空 ``files`` 是合法且推荐的。
+        """
+        session = self._edit_session()
+        touched = session.touched_files() if session is not None else []
+        if not touched:
+            return list(written)
+        merged = sorted({str(item) for item in written} | set(touched))
+        for path in touched:
+            if path not in {str(item) for item in written}:
+                self.evidence(result, "edit", path=path, edits=session.touched.get(path, 0))
+        self.ctx.events.emit(
+            "edit_tools_applied", agent=self.role_id, node=task.node_id, iteration=task.iteration,
+            payload={"touched": touched, "edits": dict(session.touched),
+                     "rejected": len(session.rejected),
+                     "contract_files": [str(item) for item in written]},
+        )
+        return merged
+
+    @staticmethod
+    def _edit_audit(session: Any) -> Dict[str, Any]:
+        """进 code_manifest 的 edit 会话快照（未启用时为空 dict）。"""
+        if session is None:
+            return {}
+        return {"touched": dict(session.touched), "rejected": session.rejected[:50]}
 
     @staticmethod
     def _self_check_label(check: Dict[str, Any]) -> str:
@@ -436,8 +685,224 @@ class DeveloperAgent(BaseAgent):
             "stdout_tail": "", "stderr_tail": "; ".join(unsupported)[:200], "duration_ms": 0,
         }
 
+    @staticmethod
+    def _required_public_api(perception: Perception) -> Dict[str, List[str]]:
+        """requirement_spec.public_api → {module: [symbols]}（导出契约自检用）。"""
+        spec = perception.spec if isinstance(perception.spec, dict) else {}
+        api = spec.get("public_api")
+        if not isinstance(api, list):
+            return {}
+        required: Dict[str, List[str]] = {}
+        for item in api:
+            if not isinstance(item, dict):
+                continue
+            module = str(item.get("module") or "").strip()
+            symbol = str(item.get("symbol") or "").strip()
+            if module and symbol:
+                required.setdefault(module, []).append(symbol)
+        return required
+
+    @staticmethod
+    def _api_contract_items(perception: Perception) -> List[Dict[str, Any]]:
+        """public_api 原始条目（带 returns / methods / errors），供结构自检使用。"""
+        spec = perception.spec if isinstance(perception.spec, dict) else {}
+        api = spec.get("public_api")
+        return [item for item in api if isinstance(item, dict)] if isinstance(api, list) else []
+
+    @staticmethod
+    def _return_type_name(signature: str) -> str:
+        """从签名里取出对象返回类型名（剥掉 Optional[...]/list[...] 外壳）。"""
+        text = str(signature or "")
+        if "->" not in text:
+            return ""
+        ret = text.split("->", 1)[1].strip()
+        ret = re.sub(r"^[A-Za-z_][A-Za-z0-9_]*\[(.*)\]$", r"\1", ret).strip()
+        match = re.match(r"([A-Za-z_][A-Za-z0-9_]*)\Z", ret)
+        return match.group(1) if match else ""
+
+    def _contract_shape_findings(self, perception: Perception,
+                                 package: str) -> List[Dict[str, Any]]:
+        """静态核对交付代码是否兑现契约的 returns 字段与 methods 方法名。
+
+        2026-12-17 实测：契约声明 `quick_reply(...) -> Draft` 且测试读 `draft.recipient`，
+        实现给的是 `recipients`；`image_smart_tag(...) -> ImageTagResult` 测试读 `label`，
+        实现给的是 `tags`。7 条用例因此永远失败，而自检只查 `hasattr(module, symbol)`
+        一路放行。这里在导入自检之外补一层 AST 核对：返回类型若是包内定义的类，
+        其 dataclass 字段/类属性必须覆盖契约声明的全部字段名；类符号必须具备声明的方法。
+        """
+        items = self._api_contract_items(perception)
+        if not items:
+            return []
+        sandbox = getattr(self.ctx, "sandbox", None)
+        if sandbox is None:
+            return []
+        package_name = str(package or "").strip()
+        try:
+            files = [name for name in (sandbox.list_files() or [])
+                     if str(name).endswith(".py") and not self._is_test_file(name)]
+        except Exception:  # noqa: BLE001 - 读不到清单就不做这层核对，不拖垮节点
+            return []
+
+        # 包内「类名 → {字段名, 方法名}」，取自 AST（不 import，不执行交付代码）
+        classes: Dict[str, Dict[str, set]] = {}
+        for name in files:
+            try:
+                tree = ast.parse(sandbox.read_file(name))
+            except Exception:  # noqa: BLE001 - 语法错由导入自检报，这里跳过
+                continue
+            if package_name and not (str(name).startswith(package_name + "/")
+                                     or str(name) == package_name + ".py"):
+                continue
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.ClassDef):
+                    continue
+                fields: set = set()
+                methods: set = set()
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        methods.add(item.name)
+                    elif isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
+                        fields.add(item.target.id)
+                    elif isinstance(item, ast.Assign):
+                        for target in item.targets:
+                            if isinstance(target, ast.Name):
+                                fields.add(target.id)
+                    elif isinstance(item, ast.ClassDef):
+                        fields.add(item.name)      # dataclass 之外的嵌套类型不算字段
+                # dataclass 字段也可能写在 __init__ 的 self.x = ... 里
+                for sub in ast.walk(node):
+                    if (isinstance(sub, ast.Assign) and len(sub.targets) == 1
+                            and isinstance(sub.targets[0], ast.Attribute)
+                            and isinstance(sub.targets[0].value, ast.Name)
+                            and sub.targets[0].value.id == "self"):
+                        fields.add(sub.targets[0].attr)
+                classes.setdefault(node.name, {"fields": fields, "methods": methods})
+
+        findings: List[Dict[str, Any]] = []
+        for item in items:
+            symbol = str(item.get("symbol") or "").strip()
+            kind = str(item.get("kind") or "").strip()
+            signature = str(item.get("signature") or "")
+            if kind == "class":
+                declared = [str(m.get("name") or "") for m in (item.get("methods") or [])
+                            if isinstance(m, dict)]
+                known = (classes.get(symbol) or {}).get("methods", set())
+                missing = [name for name in declared if name and name not in known]
+                if missing:
+                    findings.append({
+                        "rule": "public_api_method_missing", "symbol": symbol,
+                        "missing": missing,
+                        "message": (f"契约声明类 `{symbol}` 的方法 {missing} 在交付代码里找不到"
+                                    "（测试按这些方法名调用）"),
+                    })
+                continue
+            ret_type = self._return_type_name(signature)
+            declared = [str(f.get("name") or "") for f in (item.get("returns") or [])
+                        if isinstance(f, dict)]
+            if not ret_type or not declared or ret_type not in classes:
+                continue
+            known = classes[ret_type]["fields"] | classes[ret_type]["methods"]
+            missing = [name for name in declared if name and name not in known]
+            if missing:
+                findings.append({
+                    "rule": "public_api_return_field_missing", "symbol": symbol,
+                    "return_type": ret_type, "missing": missing,
+                    "message": (f"`{symbol}` 声明返回 `{ret_type}`，契约要求字段 {missing}，"
+                                f"交付的 `{ret_type}` 里没有这些字段（测试按字段名断言）"),
+                })
+        return findings
+
+    def _patch_layer_findings(self, perception: Perception, package: str) -> List[Dict[str, Any]]:
+        """静态检出「补丁层重复实现/覆盖契约公开符号」。
+
+        2026-12-17 实测（docs/58）：optimize #1 新建 `secure_mail/fixes.py`，用
+        `setattr(core_module, name, replacement)` 覆盖 10 个公开函数，并在 `__init__.py`
+        里二次重导出同名符号。`hasattr` 自检对此完全无感，结果 `fixes.login()` 用缺字段
+        的载荷覆盖 `core.TOKEN_SESSIONS`，`core.verify_session_token` 因 `remembered != payload`
+        判令牌无效——一次引入 16 条用例失败。补丁层本身不是错误（重构也可能这么做），
+        但覆盖**契约冻结的公开符号**会让「接口只有一份实现」这条不变量失效，必须在自检拦下。
+        """
+        items = self._api_contract_items(perception)
+        symbols = {str(item.get("symbol") or "").strip() for item in items}
+        symbols.discard("")
+        if not symbols:
+            return []
+        sandbox = getattr(self.ctx, "sandbox", None)
+        if sandbox is None:
+            return []
+        package_name = str(package or "").strip()
+        try:
+            files = [name for name in (sandbox.list_files() or [])
+                     if str(name).endswith(".py") and not self._is_test_file(name)]
+        except Exception:  # noqa: BLE001
+            return []
+
+        findings: List[Dict[str, Any]] = []
+        # 公开符号 → 定义它的模块列表。只有「同一符号在多个模块各自定义」才算补丁层：
+        # 契约声明 module=pkg（顶层包）而实现在 pkg/core.py、由 __init__ 重导出是合法布局，
+        # 不能因为「不在 __init__ 里定义」就判重复实现。
+        definitions: Dict[str, List[Dict[str, Any]]] = {}
+        for name in files:
+            try:
+                tree = ast.parse(sandbox.read_file(name))
+            except Exception:  # noqa: BLE001
+                continue
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                func = node.func
+                if not (isinstance(func, ast.Name) and func.id == "setattr" and len(node.args) >= 3):
+                    continue
+                target, attr = node.args[0], node.args[1]
+                # 只认「给模块对象打补丁」：setattr(some_module, "login", impl)
+                target_text = ast.unparse(target) if hasattr(ast, "unparse") else ""
+                if not re.search(r"(module|mod|core|_module)\b", target_text):
+                    continue
+                if isinstance(attr, ast.Constant) and isinstance(attr.value, str) \
+                        and attr.value in symbols:
+                    findings.append({
+                        "rule": "public_api_monkeypatched", "file": str(name),
+                        "line": int(getattr(node, "lineno", 0)), "symbol": attr.value,
+                        "message": (f"{name}:{getattr(node, 'lineno', 0)} 用 "
+                                    f"`setattr(..., {attr.value!r}, ...)` 覆盖了契约冻结的公开符号；"
+                                    "公开符号必须只有一份实现，请直接修改它原本所在的模块"),
+                    })
+            if package_name and not str(name).startswith(package_name + "/"):
+                continue
+            if str(name).endswith("__init__.py"):
+                continue          # __init__ 的重导出是契约要求，不算重复实现
+            for node in tree.body:
+                defined = getattr(node, "name", None)
+                if (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                        and defined in symbols):
+                    definitions.setdefault(str(defined), []).append({
+                        "file": str(name), "line": int(getattr(node, "lineno", 0)),
+                    })
+        for symbol, sites in definitions.items():
+            if len(sites) < 2:
+                continue
+            listed = "、".join(f"{item['file']}:{item['line']}" for item in sites)
+            findings.append({
+                "rule": "public_api_redefined_in_module", "file": sites[-1]["file"],
+                "line": sites[-1]["line"], "symbol": symbol,
+                "message": (f"契约公开符号 `{symbol}` 在多个模块各自实现（{listed}）："
+                            "公开符号应只有一份实现，补丁层会让跨模块状态不一致"),
+            })
+        # 去重：同一 (rule, file, symbol) 只报一次
+        seen: set = set()
+        unique: List[Dict[str, Any]] = []
+        for item in findings:
+            key = (item["rule"], item.get("file", ""), item.get("symbol", ""))
+            if key in seen:
+                continue
+            seen.add(key)
+            unique.append(item)
+        return unique
+
     def _self_check(self, package: str, task: NodeTask,
-                    files: Optional[List[str]] = None) -> Dict[str, Any]:
+                    files: Optional[List[str]] = None,
+                    required_api: Optional[Dict[str, List[str]]] = None,
+                    perception: Optional[Perception] = None) -> Dict[str, Any]:
         deliverables = [name for name in (files or []) if not self._is_test_file(name)]
         deliverable_py = [name for name in deliverables if str(name).endswith(".py")]
         if files is not None and not deliverable_py and not self._package_importable_dir(package):
@@ -445,18 +910,55 @@ class DeveloperAgent(BaseAgent):
             # 让失败点失真。改为工具链判定——能真实校验就校验，不能就 unsupported 判失败。
             # 只看"交付包自身文件"：optimize 轮次连带重写的 tests/test_*.py 不参与判定。
             return self._nonpython_check(deliverables)
+        # 自检加强（docs/57）：原来只 `import 包`，子模块语法错误、__init__ 遮蔽子模块、
+        # 测试套件 import 的符号缺失全部漏检（实测自检通过后仍 27/57 测试失败）。
+        # 现在：① 编译沙箱内全部 .py（含 scripts/docs 外文件）② import 顶层包
+        # ③ pkgutil.walk_packages 逐个 import 所有子模块。
+        package_name = str(package or "").strip()
+        lines = [
+            "import importlib, pathlib, pkgutil, py_compile",
+            "for f in pathlib.Path('.').rglob('*.py'):",
+            "    if '.mas_verify' in f.parts:",
+            "        continue",
+            "    py_compile.compile(str(f), doraise=True)",
+            f"p = importlib.import_module({package_name!r})",
+            "[importlib.import_module(m.name) for m in "
+            "pkgutil.walk_packages(getattr(p, '__path__', []), p.__name__ + '.')]",
+            f"required = {dict(required_api or {})!r}",
+            "for mod, syms in required.items():",
+            "    m = importlib.import_module(mod)",
+            "    for sym in syms:",
+            "        if not hasattr(m, sym):",
+            "            raise AssertionError(f'public_api missing: {mod}.{sym}')",
+            "print('import-ok')",
+        ]
+        check_script = "\n".join(lines)
         check = self.sandbox_run(
-            [self.ctx.sandbox.python, "-c", f"import {package}; print('import-ok')"],
+            [self.ctx.sandbox.python, "-c", check_script],
             env_extra={"PYTHONPATH": str(self.ctx.sandbox.root)},
         )
         outcome = {
             "cmd": " ".join(check.cmd),
             "exit_code": check.exit_code,
             "ok": check.ok,
-            "stdout_tail": check.stdout.strip()[-200:],
-            "stderr_tail": check.stderr.strip()[-200:],
+            "stdout_tail": check.stdout.strip()[-400:],
+            "stderr_tail": check.stderr.strip()[-1200:],
             "duration_ms": check.duration_ms,
         }
+        # 契约形状与补丁层核对（框架进程内 AST 静态检查，不执行交付代码）。
+        # 只在导入自检已通过时追加判定：导入都失败时根因在那边，不必叠加噪音。
+        if perception is not None and outcome["ok"]:
+            contract_findings = self._contract_shape_findings(perception, package_name)
+            patch_findings = self._patch_layer_findings(perception, package_name)
+            findings = contract_findings + patch_findings
+            outcome["contract_findings"] = findings
+            if findings:
+                outcome["ok"] = False
+                outcome["stderr_tail"] = (
+                    (outcome.get("stderr_tail") or "")
+                    + "\n" + "\n".join(f"[{item['rule']}] {item['message']}"
+                                       for item in findings[:8])
+                ).strip()
         # 混合交付（Python + JS/C++ 等同轮出现）：导入自检之外，非 Python 代码文件
         # 同样要过工具链校验，任何一侧不可验证都整体 fail closed。
         code_non_py = [name for name in deliverables
@@ -475,6 +977,70 @@ class DeveloperAgent(BaseAgent):
         return {"declared": declared, "probed": probe.get("shape") or "",
                 "evidence": probe.get("evidence") or []}
 
+    def _derive_fp_mapping(
+        self, task: NodeTask, data: Dict[str, Any], perception: Perception,
+        written: List[str],
+    ) -> Tuple[Dict[str, str], str]:
+        """模型没交 fp_mapping 时，按方案设计的 requirement_coverage 确定性补齐。
+
+        2026-12-17 实测（docs/58 §3.2）：implement 的输出只有 mode/package/files，
+        manifest 的 fp_mapping 为空——审查节点会据此对 21 个功能点各判一条
+        ``unimplemented_function_point``（本轮因测试未过没走到 review 才没爆发）。
+        方案设计里本来就有「功能点 → 模块.函数」的映射，且它经过 solution 节点
+        「必须覆盖全部功能点」的校验，是比模型临时漏写更可靠的来源。
+
+        只保留**能核验**的条目（文件在交付清单里、符号在 AST 中确实被定义），
+        核验不通过的条目丢弃而不是原样写进去——否则只是把「未映射」换成
+        「映射到不存在的符号」，审查照样判阻塞。
+        """
+        declared = data.get("fp_mapping") if isinstance(data.get("fp_mapping"), dict) else {}
+        if declared:
+            return dict(declared), "model"
+        design = perception.found.get("solution_design") or {}
+        coverage = design.get("requirement_coverage") or []
+        if not isinstance(coverage, list) or not coverage:
+            return {}, "empty"
+        known_files = {str(name).replace("\\", "/") for name in (written or [])}
+        try:
+            known_files |= {str(name).replace("\\", "/")
+                            for name in (self.ctx.sandbox.list_files() or [])}
+        except Exception:  # noqa: BLE001 - 清单读不到就只用本轮写下的文件
+            pass
+        derived: Dict[str, str] = {}
+        dropped: List[str] = []
+        for item in coverage:
+            if not isinstance(item, dict):
+                continue
+            fp_id = str(item.get("id") or "").strip()
+            target = str(item.get("target") or "").strip()
+            if not fp_id or "::" not in target:
+                continue
+            file, symbol = target.split("::", 1)
+            file = file.strip().replace("\\", "/")
+            symbol = symbol.strip().split(".")[0]
+            if file not in known_files or not file.endswith(".py"):
+                dropped.append(f"{fp_id}:{target}")
+                continue
+            try:
+                tree = ast.parse(self.ctx.sandbox.read_file(file))
+            except Exception:  # noqa: BLE001 - 读不到/解析不了都按不可核验丢弃
+                dropped.append(f"{fp_id}:{target}")
+                continue
+            defined = {node.name for node in ast.walk(tree)
+                       if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
+            if symbol not in defined:
+                dropped.append(f"{fp_id}:{target}")
+                continue
+            derived[fp_id] = f"{file}::{symbol}"
+        if dropped:
+            self.ctx.events.emit(
+                "fp_mapping_derived_partial", agent=self.role_id, node=task.node_id,
+                iteration=task.iteration, severity="warning",
+                payload={"dropped": dropped[:20],
+                         "note": "方案设计的映射目标在交付代码里不可核验，已丢弃这些条目"},
+            )
+        return derived, "solution_coverage" if derived else "empty"
+
     def _apply_implementation(
         self, task: NodeTask, generation: Generation, perception: Perception,
         context: Dict[str, Any], result: AgentResult,
@@ -492,19 +1058,36 @@ class DeveloperAgent(BaseAgent):
                             if isinstance(baseline_artifact, dict) else "")
         package = (data.get("package") or baseline_package
                    or self.ctx.config.llm.get("offline", {}).get("package_name", "delivery"))
-        self_check = self._self_check(package, task, written)
+        self_check = self._self_check(package, task, written,
+                                      required_api=self._required_public_api(perception),
+                                      perception=perception)
         change_set = self._publish_change_set(task, result)
         mode = data.get("mode") or context.get("mode") or "first"
         if (isinstance(baseline_artifact, dict) and baseline_artifact.get("applicable")
                 and mode == "first"):
             mode = "incremental"
         stats = self.ctx.sandbox.code_stats(written)
+        all_files = self._all_deliverable_files()
+        all_stats = self.ctx.sandbox.code_stats(all_files)
+        fp_mapping, fp_mapping_source = self._derive_fp_mapping(task, data, perception, written)
+        if fp_mapping_source == "solution_coverage":
+            self.ctx.events.emit(
+                "fp_mapping_derived", agent=self.role_id, node=task.node_id,
+                iteration=task.iteration, severity="warning",
+                payload={"count": len(fp_mapping),
+                         "note": ("模型未输出 fp_mapping：已按方案设计的 requirement_coverage "
+                                  "确定性补齐（只保留可在交付代码里核验的条目）")},
+            )
         manifest = {
             "package": package,
             "files": written,
+            "all_files": all_files,
+            "changed_files": written,
             "loc": stats.get("total_loc", 0),
+            "total_loc": all_stats.get("total_loc", 0),
             "functions": data.get("functions", []),
-            "fp_mapping": data.get("fp_mapping", {}),
+            "fp_mapping": fp_mapping,
+            "fp_mapping_source": fp_mapping_source,
             "self_check": self_check,
             "shape_probe": self._shape_probe(perception.spec, written),
             "mode": mode,
@@ -548,27 +1131,142 @@ class DeveloperAgent(BaseAgent):
                 result.error = ("交付语言不受支持（unsupported，fail closed）："
                                 + (self_check.get("stderr_tail") or self_check.get("note", ""))[:200])
             else:
-                result.error = f"导入自检失败: {self_check.get('stderr_tail', '')[:200]}"
+                result.error = f"导入自检失败: {self_check.get('stderr_tail', '')[-600:]}"
 
-    # ---------------------------------------------------------------- 缺陷修复
+    # ---------------------------------------------------------------- 修复轮代码快照
+    #: 修复轮快照目录（run_dir 下，与沙箱 code/ 平级）。保留「本轮改动前」的源码，
+    #: 用于自检失败时回滚——不回滚的代价是实测过的：optimize #2 改坏 `__init__.py`
+    #: 重导出后，下一轮 test 直接 0/63，研发只能在 #3 花一整轮把导出补回去。
+    SNAPSHOT_DIRNAME = "code_snapshots"
+
+    def _snapshot_dir(self, task: NodeTask) -> Path:
+        run_dir = Path(getattr(self.ctx, "run_dir", "."))
+        return run_dir / self.SNAPSHOT_DIRNAME / f"iter{int(task.iteration):02d}"
+
+    def _snapshot_code(self, task: NodeTask) -> Dict[str, Any]:
+        """把本轮改动**之前**的交付源码复制到快照目录（失败时据此回滚）。"""
+        sandbox = getattr(self.ctx, "sandbox", None)
+        root = Path(getattr(sandbox, "root", "")) if sandbox is not None else None
+        if not root or not root.is_dir():
+            return {"taken": False, "reason": "sandbox_root_unavailable"}
+        target = self._snapshot_dir(task)
+        try:
+            if target.exists():
+                shutil.rmtree(target, ignore_errors=True)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(
+                root, target,
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", ".mas_verify"),
+            )
+        except OSError as exc:
+            return {"taken": False, "reason": f"snapshot_failed: {exc}"}
+        files = sum(1 for path in target.rglob("*") if path.is_file())
+        return {"taken": True, "path": str(target), "files": files}
+
+    def _restore_snapshot(self, task: NodeTask) -> Dict[str, Any]:
+        """自检/回归失败时把交付代码恢复成本轮改动前的样子。
+
+        「恢复」= 快照里的文件写回原处 + 本轮**新增**的文件删除。只覆盖不回删的话，
+        回滚后包里会留下一个不再被任何模块 import 的补丁文件（如实测的 fixes.py），
+        下一轮研发看到它仍会以为补丁层是既有实现的一部分。
+        """
+        sandbox = getattr(self.ctx, "sandbox", None)
+        root = Path(getattr(sandbox, "root", "")) if sandbox is not None else None
+        source = self._snapshot_dir(task)
+        if not root or not source.is_dir():
+            return {"restored": False, "reason": "snapshot_missing"}
+        restored: List[str] = []
+        removed: List[str] = []
+        try:
+            for path in sorted(source.rglob("*")):
+                if not path.is_file():
+                    continue
+                relative = path.relative_to(source)
+                if self._is_test_file(relative.as_posix()):
+                    continue          # 测试文件由 verifier 的冻结副本管辖，不碰
+                destination = root / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(path, destination)
+                restored.append(relative.as_posix())
+            # 本轮新增的文件：快照里没有、现在有、且不是测试/框架文件
+            snapshot_files = {
+                path.relative_to(source).as_posix()
+                for path in source.rglob("*") if path.is_file()
+            }
+            for path in sorted(root.rglob("*")):
+                if not path.is_file():
+                    continue
+                relative = path.relative_to(root).as_posix()
+                if relative in snapshot_files or self._is_test_file(relative):
+                    continue
+                if relative.startswith(".mas_verify/") or "__pycache__" in relative:
+                    continue
+                try:
+                    path.unlink()
+                    removed.append(relative)
+                except OSError:
+                    pass
+        except OSError as exc:
+            return {"restored": False, "reason": f"restore_failed: {exc}",
+                    "files": restored[:20], "removed": removed[:20]}
+        return {"restored": True, "files": restored, "count": len(restored),
+                "removed": removed}
+
+    def precomputed_generation(self, task: NodeTask, perception: Perception):
+        """研发节点不做生成短路；这里只借这个「生成之前」的钩子给修复轮打源码快照。
+
+        快照必须在任何落盘之前打：``edit_file`` 通道的改动发生在**生成过程中**，
+        等到 ``apply()`` 再打就已经是改完之后的状态，回滚不了。
+        ``act()`` 在调用 LLM 之前唯一会走到的方法就是本方法（见 base.act），所以借它落快照，
+        返回值恒为 None（保持「不短路」的既有行为）。
+        """
+        if task.node_id == "optimize":
+            self._pending_snapshot = self._snapshot_code(task)
+        return None
+
     def _apply_fix(
         self, task: NodeTask, generation: Generation, perception: Perception,
         context: Dict[str, Any], result: AgentResult,
     ) -> None:
         data = generation.data or {}
         files = data.get("files") or []
-        if not files:
+        session = self._edit_session()
+        # 增量编辑通道下「files 为空」是合法的：改动已由 edit_file 落盘。此时判空会把
+        # 一个成功的编辑轮整轮判 fail（"修复未产出任何文件"）。两条通道都没有产出才失败。
+        if not files and not (session is not None and session.touched):
             result.status, result.error = "fail", "修复未产出任何文件"
             result.summary = result.error
             return
         self._guard_baseline_writes(files)
-        written = self._write_files(files, task, result)
+        # 快照优先取「生成之前」那一份（precomputed_generation 里打的）；单元测试直接调
+        # _apply_fix 时没有这一步，退回在这里打——此时 edit 通道尚未落盘，语义相同。
+        snapshot = getattr(self, "_pending_snapshot", None) or self._snapshot_code(task)
+        self._pending_snapshot = None
+        written = self._write_files(files, task, result) if files else []
+        written = self._merge_touched(written, task, result)
         baseline_artifact = perception.found.get("baseline") or {}
         package = (data.get("package")
                    or (perception.found.get("code_manifest") or {}).get("package")
                    or (baseline_artifact.get("package") if isinstance(baseline_artifact, dict) else "")
                    or "delivery")
-        self_check = self._self_check(package, task, written)
+        self_check = self._self_check(package, task, written,
+                                      required_api=self._required_public_api(perception),
+                                      perception=perception)
+        rollback: Dict[str, Any] = {}
+        if not self_check.get("ok"):
+            # 自检失败 = 本轮改动不可交付。回滚到改动前，避免坏代码流进下一轮测试
+            # （实测 optimize #2 自检通过但破坏重导出、下一轮 0/63；这里把「自检拦下」
+            # 与「万一没拦下」两种情况都收敛到「不把坏代码交给下游」）。
+            rollback = self._restore_snapshot(task)
+            self.ctx.events.emit(
+                "fix_rolled_back", agent=self.role_id, node=task.node_id,
+                iteration=task.iteration, severity="error",
+                payload={"reason": "self_check_failed",
+                         "error": str(self_check.get("stderr_tail") or "")[-600:],
+                         "snapshot": snapshot, "rollback": rollback,
+                         "note": ("导入自检/契约核对未通过：已把交付代码恢复到本轮改动前，"
+                                  "本轮不产出任何修复（下游测试节点不会拿到坏代码）")},
+            )
         change_set = self._publish_change_set(task, result)
 
         open_bugs = context.get("open_bugs") or []
@@ -584,6 +1282,27 @@ class DeveloperAgent(BaseAgent):
             frozen_suite = None
         fix_items: List[Dict[str, Any]] = []
         all_ok = bool(self_check.get("ok"))
+        rolled_back = bool(rollback.get("restored"))
+        if not all_ok:
+            # 自检未过（且已回滚）：代码回到了改动前，再跑定向回归只会把「上一轮就失败」
+            # 的用例重跑一遍并记成「本轮修复未生效」。本轮如实记为未修复，不产生假证据。
+            for bug in open_bugs:
+                fix_items.append({
+                    "bug_id": bug.get("id"),
+                    "fp_id": bug.get("fp_id"),
+                    "op": bug.get("op", ""),
+                    "category": bug.get("category"),
+                    "strategy": (data.get("fix_strategies") or {}).get(
+                        bug.get("op", ""), "按需求契约语义修正实现"),
+                    "regression": {
+                        "cmd": "", "exit_code": None, "failed": None,
+                        "skipped": "self_check_failed",
+                        "reason": ("本轮改动未通过自检并已回滚，未执行定向回归"
+                                   "（代码与上一轮相同，跑出来的结论不代表本轮修复）"),
+                    },
+                    "regression_ok": False,
+                })
+            open_bugs = []
         for bug in open_bugs:
             item = {
                 "bug_id": bug.get("id"),
@@ -656,14 +1375,83 @@ class DeveloperAgent(BaseAgent):
                 },
             )
 
+        # 全量冻结套件回归（docs/58 §3.5）：定向回归只跑缺陷关联的那几条用例，
+        # 跨功能回归（改 login 弄坏 search、改导出弄崩 import）在本节点完全看不见——
+        # 实测 optimize #2 定向回归 0/10 通过后交付，下一轮 test 直接 0/63。
+        # 这里追加一次**全量**冻结套件执行，并与**上一轮测试报告的失败集合**对比：
+        # 上一轮就失败的用例本轮仍失败是正常进度，上一轮通过、本轮失败的才是回归。
+        # 出现回归就回滚本轮改动，绝不让「修好 1 条、弄坏 25 条」的代码流到测试节点。
+        full_regression: Dict[str, Any] = {}
+        if self_check.get("ok") and not rolled_back and frozen_suite is not None:
+            # full_stack 形态必须带上服务启动命令，否则套件起不了服务、全量失败会被
+            # 误判成「本轮改坏」而回滚——命令取自上一轮 test_report（与 tester 同源）。
+            service_cmd = [str(part) for part in
+                           ((test_report.get("service") or {}).get("command") or [])] or None
+            execution = execute_frozen_suite(
+                self.ctx.sandbox, self.ctx.run_dir, frozen_suite,
+                iteration=task.iteration, tag="developer-full", service_cmd=service_cmd,
+            )
+            parsed = execution.result or {}
+            total = int(parsed.get("total") or 0)
+            failed = int(parsed.get("failed") or 0)
+            previously_failing = {
+                str(item.get("test") or "")
+                for item in (test_report.get("failures") or []) if isinstance(item, dict)
+            }
+            current_failures = [
+                {
+                    "test": str(case.get("class", "")) + "." + str(case.get("test", "")),
+                    "message": str(case.get("message", ""))[:200],
+                }
+                for case in (parsed.get("cases") or []) if case.get("status") != "passed"
+            ]
+            newly_broken = [item for item in current_failures
+                            if item["test"] not in previously_failing]
+            full_regression = {
+                "cmd": " ".join(execution.exec.cmd),
+                "exit_code": execution.exec.exit_code,
+                "total": total, "failed": failed,
+                "previously_failing": len(previously_failing),
+                "newly_broken": newly_broken[:20],
+                "newly_broken_count": len(newly_broken),
+            }
+            # total==0 表示 runner 没产出逐用例记录（通道问题），不能据此判本轮改坏。
+            if total and newly_broken:
+                rollback = self._restore_snapshot(task)
+                rolled_back = bool(rollback.get("restored"))
+                all_ok = False
+                for item in fix_items:
+                    # 定向回归的结论是对「已回滚的代码」跑的，不能再算作本轮修复有效。
+                    item["regression_ok"] = False
+                    item["regression"] = {
+                        "cmd": "", "exit_code": None, "failed": None,
+                        "skipped": "rolled_back_by_full_regression",
+                        "reason": "全量冻结套件回归出现新破坏，本轮改动已回滚",
+                    }
+                self.ctx.events.emit(
+                    "fix_rolled_back", agent=self.role_id, node=task.node_id,
+                    iteration=task.iteration, severity="error",
+                    payload={"reason": "full_regression_failed",
+                             "full_regression": full_regression, "rollback": rollback,
+                             "note": ("全量冻结套件回归出现新破坏（上一轮通过、本轮失败）："
+                                      "本轮改动已回滚，不交付比上一轮更差的代码")},
+                )
         stats = self.ctx.sandbox.code_stats(written)
+        all_files = self._all_deliverable_files()
+        all_stats = self.ctx.sandbox.code_stats(all_files)
+        previous_manifest = perception.found.get("code_manifest") or {}
         manifest = {
             "package": package,
-            "files": written,
+            "files": [] if rolled_back else written,
+            "all_files": all_files,
+            "changed_files": [] if rolled_back else written,
             "loc": stats.get("total_loc", 0),
-            "functions": data.get("functions", []),
-            "fp_mapping": data.get("fp_mapping", {}),
+            "total_loc": all_stats.get("total_loc", 0),
+            "functions": data.get("functions") or previous_manifest.get("functions", []),
+            "fp_mapping": data.get("fp_mapping") or previous_manifest.get("fp_mapping", {}),
             "self_check": self_check,
+            "snapshot": snapshot,
+            "rollback": rollback,
             "shape_probe": self._shape_probe(perception.spec, written),
             "mode": "fix",
             "baseline_mode": bool(isinstance(baseline_artifact, dict)
@@ -673,6 +1461,8 @@ class DeveloperAgent(BaseAgent):
             "defects_injected": [],
             "notes": data.get("notes", ""),
             "file_stats": stats.get("files", []),
+            # 增量编辑通道的宿主事实：改了哪些文件、几次编辑、几次被拒（审计用）。
+            "edit_session": self._edit_audit(session),
         }
         fix_summary = {
             "fixed": len(fix_items),
@@ -711,16 +1501,27 @@ class DeveloperAgent(BaseAgent):
             "fix_test_report": fix_test_report,
         })
         result.status = "pass" if all_ok else "fail"
+        if rolled_back:
+            result.error = ("导入自检/契约核对未通过，已回滚本轮改动："
+                            + str(self_check.get("stderr_tail") or "")[-400:])
         # 分母只算「研发侧可执行定向回归」的缺陷：隐藏用例缺陷在门禁复跑前没有可判定的
         # 回归结论，计入分母会把「未验证」写成「回归失败」（reconx-core-02 实测 0/5）。
+        edit_note = ""
+        if session is not None and session.touched:
+            edits = sum(session.touched.values())
+            edit_note = (f"；增量编辑 {len(session.touched)} 个文件共 {edits} 处"
+                         + (f"（另有 {len(session.rejected)} 次被拒）" if session.rejected else ""))
         result.summary = (
             f"缺陷修复：处理 {len(fix_items)} 个缺陷（研发侧定向回归 "
             f"{sum(1 for item in verified if item['regression_ok'])}/{len(verified)} 通过"
             + (f"，{len(deferred)} 个隐藏缺陷待门禁复跑" if deferred else "")
             + f"），{self._self_check_label(self_check)}；已产出回归自测报告"
+            + ("；本轮改动未通过自检并已回滚到改动前" if rolled_back else "")
+            + edit_note
         )
         result.events = ["bug_fixed"]
-        result.broadcast_payload = {"summary": result.summary, "fixed": [item["bug_id"] for item in fix_items]}
+        result.broadcast_payload = {"summary": result.summary, "fixed": [item["bug_id"] for item in fix_items],
+                                    "rolled_back": rolled_back}
         self.ctx.events.emit(
             "bug_fixed", agent=self.role_id, node=task.node_id, iteration=task.iteration,
             payload={"fixed": len(fix_items), "all_regression_ok": all_ok},
@@ -746,7 +1547,14 @@ class DeveloperAgent(BaseAgent):
             contract={"question": "原始问题", "answer": "结论", "impact": "对实现与测试的影响"},
             context={"question": question, "fp_id": fp_id},
         )
+        task = NodeTask(node_id="consultation", title="需求歧义澄清", role=self.role_id,
+                        kind="task", iteration=0)
+        self._begin_live(task, task_kind="consultation")
         generation = self.ctx.llm.generate("consultation", prompt, {"question": question, "fp_id": fp_id})
+        # 协商调用同样计入 llm_traces / token 统计（此前直接 generate 未留痕，
+        # 运行详情把 15 次调用显示成 9 次，见 docs/57 问题 7）。
+        self._trace_llm(task, prompt, generation, error=generation.error,
+                        task_kind="consultation")
         answer = generation.data or {"answer": "（无法澄清）"}
         answer.setdefault("question", question)
         answer.setdefault("fp_id", fp_id)

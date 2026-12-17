@@ -16,11 +16,11 @@ system:
 # openai_compatible 走标准 /chat/completions 接口处理任意需求
 llm:
   provider: "openai_compatible"
-  # 该端点实测可用模型：DeepSeek / Qwen / GLM。默认模型为 Qwen（2026-11-04 起）。
-  # 历史实测记录：Qwen 与 GLM 在 implement/optimize 这类长 JSON 生成任务上出现过
-  # 把预算耗在思考链里、返回空正文的情况；出现空正文时由 downgrade_reasoning_effort 降级重试兜底。
-  model: "Qwen"
-  base_url: "https://api.chat.csu.edu.cn/v1"
+  # 当前经本机 Magpie 网关（127.0.0.1:3425）调用 WorkBuddy 的 Hy4 flash 免费版：
+  # Magpie /v1/models 报 context_window=960000、max_output_tokens=64000、free=true、rate=0；
+  # 当前版本对本机请求不校验 Key（实测占位 Key 可用），但依赖 Magpie 常驻且 WorkBuddy 登录态有效。
+  model: "workbuddy/hy4flash-free"
+  base_url: "http://127.0.0.1:3425/v1"
   # API Key / BASE_URL 不写在本文件里，按优先级外注（后者覆盖前者）：
   #   1) config/credentials.yaml（本地凭据文件，前端「设为默认」写入）
   #   2) 环境变量：下方 api_key_env / base_url_env 指定的变量名
@@ -70,8 +70,9 @@ llm:
     backoff_s: 3.0
   # 上下文窗口（token）：端点不返回该值，前端"已用/总量"进度条用。
   # 平台公告：模型名不再含版本号（DeepSeek / Qwen / GLM / Embedding / Reranker），
-  # 上下文大小随资源调整、当前均不超过 256K，故默认取 262144；可在前端「模型配置」弹窗修改。
-  context_window: 262144
+  # 上下文大小随资源调整、当前均不超过 256K，原默认取 262144；
+  # 现按 Magpie /v1/models 的元数据设为 960000（Hy4 flash），可在前端「模型配置」弹窗修改。
+  context_window: 960000
   offline:
     package_name: "order_pricing"        # 交付包名（技术约束中声明的 import 名）
     inject_first_pass_defect: true       # 首轮实现注入真实缺陷，用于演示 bug→修复→回归闭环
@@ -231,6 +232,22 @@ runtime:
   # 预算按「一份 1500 行项目」估：单文件 24000、合计 60000 字符，约占 262144 窗口的 6%。
   fix_source_per_file_chars: 24000
   fix_source_total_chars: 60000
+  # 修复轮增量编辑通道（mas/edit_tools.py）：给 optimize 节点下发 read_file / list_files /
+  # edit_file 三个工具，改动用「old_string → new_string 唯一匹配」表达，输出量从 O(整个文件)
+  # 降到 O(改动)——修复一个缺陷不再需要重吐整份源码（docs/48：整份重写 6 文件 618 行，
+  # 把已通过的用例改坏）。
+  #   · implement 首轮不启用（从零生成时全量 files 通道更直接）；
+  #   · 与全量通道并存：模型要新建文件时仍走交付契约的 files 字段；
+  #   · 落盘事实由宿主记录（edit_session.touched），code_manifest.files 不采信模型自报；
+  #   · 基线测试文件（baseline.test_files）受保护，edit_file 直接拒绝并回灌原因。
+  # 注意：optimize 不在 llm.tools_nodes 里（它靠 json_mode 强制 JSON），edit 工具走本段
+  # 独立闸门；命中后该节点失去 response_format 约束，最终 JSON 靠 Prompt 契约 + 解析兜底。
+  # 关闭（enabled: false）时 Prompt、工具面与产物逐字节回到改造前。
+  edit_tools:
+    enabled: false                # 灰度开关：先在真实运行里验证 optimize 节点再默认开
+    nodes: ["optimize"]           # 只有修复/优化节点下发；空列表=全部节点
+    read_max_chars: 24000         # 单次 read_file 回灌上限（0=不截断；超限给 next_offset 续读）
+    list_max_items: 200           # 单次 list_files 回灌条目上限
   # 上下文压缩（docs/16 的 02 文档）：已在真实链路启用（2026-11-05）。
   # 触发阈值（两条，缺一不压）：
   #   ① per_item_chars：**单产物**超过该字符数才压（默认与 prompt_artifact_max_chars 同值，
@@ -289,9 +306,23 @@ runtime:
     enabled: true               # 默认开启：命中节点按 Thought → Action → Observation 推进（docs/34）
     nodes: []                   # 空=全部节点；非空=仅这些节点走 ReAct
     max_steps: 4                # ReAct 步数上限（不含步数用尽后的收尾轮）
+    # 节点级步数覆盖：edit 工具节点（optimize）改多个文件需要 read + edit 多轮，
+    # 4 步只够「读一个文件改一处」。未列出的节点沿用 max_steps。
+    max_steps_by_node:
+      optimize: 12
     thought_max_chars: 2000     # 单步思考落事件的字符上限（0=不截断；只影响留痕，不影响回传）
     observation_max_chars: 1500 # 单条观察结果落事件的字符上限（同上）
     require_thought: false      # true=某步未抽出思考时发 react_thought_missing 告警（不阻断）
+  # 模型实时输出（mas/live.py → run_dir/llm_live.jsonl → 面板 GET /api/run/live）：
+  # 流式生成期间把增量文本（思考链 / 正文 / 工具名）落盘，面板对话气泡按字节偏移增量读，
+  # 一次长生成（实测可达数十分钟）不必等结束才看得到内容。
+  #   · 纯旁路：不影响 Generation、取消、重试、降级任何判定；写失败静默降级；
+  #   · 已完成的定稿留痕仍是 llm_traces.jsonl（带 token 预算明细），两者互不替代；
+  #   · max_chars 是单次调用的落盘上限（防一次超长生成打满磁盘与面板内存），0=不限制。
+  live_output:
+    enabled: true               # 关闭后不写 llm_live.jsonl，生成路径与改造前逐字节一致
+    flush_interval: 0.25        # 攒批间隔（秒）：避免逐 chunk 写出几十万行小记录
+    max_chars: 200000           # 单次调用增量文本上限（字符）；超出部分丢弃并在 end 行记 dropped
   # 运行结束后的飞书通知：飞书群「自定义机器人」Webhook（stdlib urllib，零依赖）。
   # 失败只落 notify_failed 事件，不改变运行结论；webhook 为空时静默跳过。
   # 填法：群设置 → 群机器人 → 添加机器人 → 自定义机器人 → 复制 Webhook 地址。

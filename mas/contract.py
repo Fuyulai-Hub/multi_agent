@@ -33,6 +33,7 @@ __all__ = [
     "extract_clauses",
     "derive_package",
     "validate_contract",
+    "validate_public_api",
     "freeze_contract",
     "load_frozen_contract",
     "verify_frozen_contract",
@@ -201,6 +202,118 @@ def _acceptance_texts(value: Any) -> List[str]:
     return texts
 
 
+#: public_api 的合法 kind 取值。
+_PUBLIC_API_KINDS = ("function", "class", "constant")
+_IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+#: 返回类型 → 必须声明 ``returns`` 字段的对象类型（返回值带字段/方法，测试要按字段断言）。
+#: 标量/容器返回（bool/str/int/list/dict/None）不需要，测试可以直接断言相等。
+_OBJECT_RETURN_HINTS = (
+    "Result", "Handle", "Report", "Session", "Draft", "Response", "Meta", "Label",
+    "Classification", "Claims", "Record", "Info", "View", "Token", "Error",
+)
+
+
+def _return_type_of(signature: str) -> str:
+    """从签名字符串里取 ``->`` 之后的返回类型（无则空串）。"""
+    text = str(signature or "")
+    return text.split("->", 1)[1].strip() if "->" in text else ""
+
+
+def _needs_returns_field(signature: str) -> bool:
+    """签名是否声明了「测试必须按字段访问」的对象返回类型。
+
+    只在返回类型名命中 :data:`_OBJECT_RETURN_HINTS` 时要求——``bool``/``str``/``list``
+    这类标量返回，测试直接断言相等即可，不存在「各猜各的字段名」的问题。
+    """
+    ret = _return_type_of(signature)
+    if not ret:
+        return False
+    # 去掉 Optional[...]/list[...] 外壳再匹配类型名
+    inner = re.sub(r"^[A-Za-z_][A-Za-z0-9_]*\[(.*)\]$", r"\1", ret).strip()
+    return any(hint in inner for hint in _OBJECT_RETURN_HINTS)
+
+
+def validate_public_api(spec: Dict[str, Any]) -> List[str]:
+    """校验 ``requirement_spec.public_api`` 的结构完备性。
+
+    背景（2026-12-17 智能安全邮箱实测，docs/58）：``public_api`` 只冻结了
+    ``module/symbol/kind/signature/purpose``，返回对象的**字段名**、类的**方法名**、
+    **错误码**与**令牌格式**全部没定义。结果测试与实现各猜各的，冻结套件里 7 条用例
+    永远无法通过（实现给 ``recipients``、测试读 ``recipient``；实现给 ``tags``、
+    测试读 ``label``；测试用 ``confirm:<mail_id>`` 当撤回令牌而实现要求 HMAC 签名）。
+
+    这里只做**结构**校验（字段存在、类型正确、标识符合法），不校验语义——
+    语义由产品 Agent 负责，框架的职责是让「契约没写清」在 intake 就被拒，
+    而不是让它流到冻结套件里变成死档。
+    """
+    errors: List[str] = []
+    raw = (spec or {}).get("public_api")
+    if raw is None:
+        return errors
+    if not isinstance(raw, list) or not raw:
+        return ["public_api_not_list"]
+    seen: set = set()
+    for index, item in enumerate(raw):
+        label = f"public_api[{index}]"
+        if not isinstance(item, dict):
+            errors.append(f"public_api_not_object:{index}")
+            continue
+        module = str(item.get("module") or "").strip()
+        symbol = str(item.get("symbol") or "").strip()
+        kind = str(item.get("kind") or "").strip()
+        signature = str(item.get("signature") or "").strip()
+        if not module or not _IDENTIFIER_RE.match(module.split(".")[0]):
+            errors.append(f"public_api_module_invalid:{label}:{module or 'empty'}")
+            continue
+        if not symbol or not _IDENTIFIER_RE.match(symbol):
+            errors.append(f"public_api_symbol_invalid:{label}:{symbol or 'empty'}")
+            continue
+        key = f"{module}.{symbol}"
+        if key in seen:
+            errors.append(f"public_api_duplicate:{key}")
+        seen.add(key)
+        if kind not in _PUBLIC_API_KINDS:
+            errors.append(f"public_api_kind_invalid:{key}:{kind or 'empty'}")
+        if not signature:
+            errors.append(f"public_api_signature_missing:{key}")
+            continue
+        if kind == "class":
+            methods = item.get("methods")
+            if not isinstance(methods, list) or not methods:
+                errors.append(f"public_api_methods_missing:{key}")
+            else:
+                for method in methods:
+                    if not isinstance(method, dict):
+                        errors.append(f"public_api_method_not_object:{key}")
+                        continue
+                    name = str(method.get("name") or "").strip()
+                    if not name or not _IDENTIFIER_RE.match(name):
+                        errors.append(f"public_api_method_name_invalid:{key}:{name or 'empty'}")
+                        continue
+                    if not str(method.get("signature") or "").strip():
+                        errors.append(f"public_api_method_signature_missing:{key}.{name}")
+                    if not str(method.get("returns") or method.get("purpose") or "").strip():
+                        errors.append(f"public_api_method_semantics_missing:{key}.{name}")
+        if _needs_returns_field(signature):
+            returns = item.get("returns")
+            if not isinstance(returns, list) or not returns:
+                errors.append(f"public_api_returns_missing:{key}")
+            else:
+                for field in returns:
+                    if not isinstance(field, dict):
+                        errors.append(f"public_api_return_field_not_object:{key}")
+                        continue
+                    name = str(field.get("name") or "").strip()
+                    if not name or not _IDENTIFIER_RE.match(name):
+                        errors.append(f"public_api_return_field_name_invalid:{key}:{name or 'empty'}")
+                        continue
+                    if not str(field.get("type") or "").strip():
+                        errors.append(f"public_api_return_field_type_missing:{key}.{name}")
+        if kind == "function" and "errors" in item and not isinstance(item.get("errors"), list):
+            errors.append(f"public_api_errors_not_list:{key}")
+    return list(dict.fromkeys(errors))
+
+
 def validate_contract(
     spec: Dict[str, Any],
     requirement_text: str,
@@ -336,6 +449,10 @@ def validate_contract(
     if package:
         spec["package"] = package
         spec["package_source"] = package_source
+
+    # 公开接口契约的结构完备性（docs/58）：只冻结签名不够，返回对象字段/类方法
+    # 缺失会让测试与实现各猜各的，且冻结后无法再改。缺失在 intake 就拒，不流到死档。
+    errors.extend(validate_public_api(spec))
 
     return {
         "valid": not errors,

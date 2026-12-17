@@ -19,7 +19,7 @@ servers:
     # 浏览器只服务框架侧取证（uiprober 直连），不下发给 LLM 工具面：
     # 否则 intake 等节点会拿到 25 个 browser_* 工具，且每次 run 白起一个浏览器。
     tools_for_llm: false
-    command: "C:/Users/Administrator/.workbuddy/binaries/node/versions/22.22.2-6/npx.cmd"
+    command: "C:/Users/Administrator/.workbuddy/binaries/node/versions/22.23.4-6/npx.cmd"
     args:
       - "-y"
       - "@playwright/mcp@latest"

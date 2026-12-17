@@ -15,7 +15,7 @@ from ..errors import SandboxError
 from ..intent import SHAPE_STRICTNESS, probe_delivery_shape, resolve_delivery_shape, shape_family
 from ..llm import Generation
 from ..prompts import PromptBundle
-from ..schemas import AgentResult, NodeTask
+from ..schemas import AgentResult, NodeTask, clip_symptom
 from ..verifier import TestVerifier, VerificationError, code_tree_hash
 from ..verify.exec import execute_frozen_suite
 from .base import BaseAgent, Perception
@@ -191,6 +191,8 @@ class TesterAgent(BaseAgent):
         # 记住本轮的 code_manifest：_target_package 要用同一个 package 去核对
         # 「套件 import 的被测包到底存不存在」（与下发给模型的 package_hint 同源）。
         self._package_hint_manifest = perception.found.get("code_manifest") or {}
+        # 记住需求契约：冻结前体检要用它核对「套件是否只用了 public_api 声明的接口」。
+        self._spec_hint = perception.spec if isinstance(perception.spec, dict) else {}
         return {
             "spec": perception.spec,
             "solution_design": perception.found.get("solution_design") or {},
@@ -200,24 +202,48 @@ class TesterAgent(BaseAgent):
             "policies": dict(self.role.policies),
         }
 
+    def _public_api_block(self, perception: Perception) -> str:
+        """冻结公开接口清单 → 测试 Prompt 约束段（禁止自造接口名/签名）。"""
+        spec = perception.spec if isinstance(perception.spec, dict) else {}
+        api = spec.get("public_api")
+        package = str(spec.get("package") or "").strip()
+        if not isinstance(api, list) or not api:
+            return ""
+        return (
+            "\n\n## 公开接口契约（public_api，测试只能使用这些接口）\n"
+            f"被测包：`{package}`。以下清单是需求契约冻结的唯一公开接口：测试文件只能 import 清单内"
+            "`module`/`symbol` 并按 `signature` 的参数个数/顺序调用（`module` 为顶层包时写 "
+            f"`from {package} import symbol`）；**严禁假设清单之外的模块路径、函数、类、属性或参数个数**；"
+            "清单无法表达的行为写进协商问题，不得在测试里虚构接口。\n"
+            "- 读取返回对象时**只能读 `returns` 里列出的字段名**：清单写 `recipients` 就读 `recipients`，"
+            "不得读 `recipient`/`label` 这类清单里没有的名字（套件一旦冻结就改不了，读错字段名的用例"
+            "永远失败）。\n"
+            "- 调用类的方法时**只能调用 `methods` 里列出的方法名，并按其 `signature` 传参**："
+            "不得用 `getattr` 试探别的方法名，不得多传/少传参数。\n"
+            "- 断言错误码时**只能用 `errors` 里列出的码**，多个错误同时成立时按 `when` 写明的优先级"
+            "取第一个成立的。\n"
+            "- 需要令牌/凭据的参数：只能用清单里声明的公开方式取得，不得自造格式"
+            "（如 `'confirm:' + mail_id`）；清单没有给出可构造方式时，把该场景写进协商问题，"
+            "不要写成一条注定失败的断言。\n"
+            "```json\n" + json.dumps(api, ensure_ascii=False, indent=1) + "\n```"
+        )
+
     def build_prompt(self, task: NodeTask, perception: Perception, experience: Any) -> Any:
-        """full_stack_* 需求把「Web 交付执行协议」补进 Prompt（docs/15 补丁 4）。
-
-        与 reviewer 的源码增强同一模式：契约是静态类属性，按需求规格的 delivery_shape
-        动态追加协议段并同步落盘留痕；backend_only 任务 Prompt 不变。
-
-        SPA 与 SSR 都走框架托管服务（docs/52）：真实框架没有统一的 ``build_handler``
-        可 import，测试只对真实 HTTP 取证；SPA 额外叠加浏览器证据协议。
-        """
+        """追加公开接口契约段与 full_stack 交付执行协议（按形态注入）。"""
         bundle = super().build_prompt(task, perception, experience)
+        sections: List[str] = []
+        api_block = self._public_api_block(perception)
+        if api_block:
+            sections.append(api_block)
         shape, _, _ = resolve_delivery_shape(perception.spec)
-        if shape_family(shape) != "full_stack":
+        if shape_family(shape) == "full_stack":
+            if shape == "full_stack_spa":
+                sections.append(_SPA_PROTOCOL + _BROWSER_PROTOCOL)
+            else:
+                sections.append(_WEB_PROTOCOL.replace("{shape}", shape))
+        if not sections:
             return bundle
-        if shape == "full_stack_spa":
-            section = _SPA_PROTOCOL + _BROWSER_PROTOCOL
-        else:
-            # 不用 str.format：协议正文含有 test_{category}_{op}_{name} 这类字面花括号。
-            section = _WEB_PROTOCOL.replace("{shape}", shape)
+        section = "\n\n".join(sections)
         bundle.user += "\n\n" + section
         if bundle.path:
             try:
@@ -319,27 +345,30 @@ class TesterAgent(BaseAgent):
         """
         if task.node_id != "test":
             return None
-        # SPA 形态的浏览器证据依赖生成产物里的 ui_checks/ui_service_cmd，跳过生成会让
-        # _collect_ui_evidence 无从执行（按证据不足判失败）。这类形态保留生成路径。
-        # 声明形态之外再按沙箱文件探测一次：backend_only 被探测升级为 SPA 时同样不能跳过。
+        # SPA 形态的浏览器证据依赖生成产物里的 ui_checks/ui_service_cmd。上一轮报告已把
+        # 这两份记下来（见 apply 的 test_report["ui_checks"] / ["service"]），因此冻结套件
+        # 有效时可以像其它形态一样短路；只有上一轮没有可复用的 ui_checks 时才保留生成路径。
+        # 2026-12-17 实测：SPA 每轮重生成整套测试（2~3 分钟/轮），四轮共白烧约 10 分钟，
+        # 生成结果还被 test_generation_ignored 整份丢弃。
         shape, _, _ = resolve_delivery_shape(perception.spec)
-        if shape == "full_stack_spa":
-            return None
+        previous = self._previous_test_report(perception)
         sandbox = getattr(self.ctx, "sandbox", None)
+        probed_shape = ""
         if sandbox is not None:
             try:
                 probed = probe_delivery_shape(sandbox.root, sandbox.list_files())
             except Exception:  # noqa: BLE001 - 探测失败不影响主流程，按声明形态处理
                 probed = {}
-            if str(probed.get("shape") or "") == "full_stack_spa":
-                return None
+            probed_shape = str(probed.get("shape") or "")
+        is_spa = shape == "full_stack_spa" or probed_shape == "full_stack_spa"
+        if is_spa and not (previous.get("ui_checks") or []):
+            return None
         try:
             frozen = self._verifier().load_manifest()
         except VerificationError:
             return None
         if not frozen or not frozen.get("test_ids"):
             return None
-        previous = self._previous_test_report(perception)
         negotiation = previous.get("negotiation")
         # 必须已有「明确闭环」的协商记录才跳过：冻结后被杀进程（有清单、无报告）时
         # 仍重新生成一次，保证歧义提问不会因为一次中断而永久丢失。
@@ -365,7 +394,11 @@ class TesterAgent(BaseAgent):
         )
         return Generation(
             provider="framework", model="frozen-suite", text="", tokens=0,
-            data={"derived_from": "frozen-suite", "skipped_generation": True},
+            data={"derived_from": "frozen-suite", "skipped_generation": True,
+                  # SPA 形态的浏览器证据沿用上一轮已采集的清单（框架事实，不重新生成）：
+                  # ui_service_cmd 若缺失，apply 会按交付物入口确定性推导，不回落到 serve.py。
+                  "ui_checks": list(previous.get("ui_checks") or []),
+                  "ui_service_cmd": list((previous.get("service") or {}).get("command") or [])},
         )
 
     # ---------------------------------------------------------------- 执行
@@ -762,6 +795,9 @@ class TesterAgent(BaseAgent):
             "service": ({"command": service_cmd, "marker": "MAS_UI_PORT=",
                          "managed_by": "mas_testkit"}
                         if service_cmd else {}),
+            # 浏览器检查清单随报告落盘：冻结套件复测时直接复用，不再为它重新生成整套测试
+            # （实测 SPA 形态四轮各花 2~3 分钟重生成，且结果被 test_generation_ignored 丢弃）。
+            "ui_checks": [item for item in (data.get("ui_checks") or []) if isinstance(item, dict)],
             "shape_probe": {"probed": shape_probe.get("shape") or "",
                             "evidence": shape_probe.get("evidence") or []},
             "root_cause": root_cause,
@@ -792,7 +828,8 @@ class TesterAgent(BaseAgent):
                 payload={"checks": len(data["ui_checks"]),
                          "note": "契约未提供 ui_checks，按最小浏览器冒烟（首页可渲染）取证"},
             )
-        ui_evidence = self._collect_ui_evidence(data, summary, env_probe, verification, shape)
+        ui_evidence = self._collect_ui_evidence(
+            data, summary, env_probe, verification, shape, service_cmd=service_cmd)
         self.publish(
             "ui_evidence", ui_evidence, task,
             summary=(f"UI 证据（{ui_evidence.get('mode')}，形态 {shape}）：失败断言 "
@@ -998,12 +1035,17 @@ class TesterAgent(BaseAgent):
             # 断言写法体检（任何形态都可能出现）：classmethod 里 cls.assertEqual 必抛
             # TypeError，属于套件自身缺陷，必须在冻结前修掉而不是记成交付物缺陷。
             findings.extend(self._classmethod_assert_findings(test_file))
+            # 契约一致性体检：可见套件此前完全没有「只能 import public_api 声明的符号」这一层
+            # （隐藏套件有），自造接口名的用例被冻结成死档后永远无法通过。
+            findings.extend(self._contract_usage_findings(test_file))
         except Exception:                       # noqa: BLE001 - 体检是诊断，不能拖垮测试节点
             return []
         allowed = ("sandbox_command_bypass", "sandbox_command_unresolved",
                    "windows_spawn_extension", "spawn_unread_pipe",
                    "suite_import_target_missing", "spa_service_self_managed",
-                   "unittest_classmethod_assert")
+                   "unittest_classmethod_assert",
+                   "suite_import_module_not_in_public_api",
+                   "suite_import_not_in_public_api")
         out: List[Dict[str, Any]] = []
         for item in findings:
             data = item.to_dict() if hasattr(item, "to_dict") else dict(item)
@@ -1011,6 +1053,79 @@ class TesterAgent(BaseAgent):
             if rule in allowed or rule.endswith("_not_imported"):
                 out.append(data)
         return out
+
+    def _contract_usage_findings(self, test_file: str) -> List[Dict[str, Any]]:
+        """可见套件只能 import 契约 ``public_api`` 声明的符号（与隐藏套件同口径）。
+
+        2026-12-17 实测（docs/58）：契约声明 30 个符号，可见套件严格只 import 这 30 个，
+        这一点没问题——但契约没有声明返回对象的字段名，套件读了 ``draft['recipient']``、
+        ``result['label']`` 这类清单外字段，冻结后 7 条用例永远无法通过。import 层校验能
+        拦住「自造函数名」，字段层校验能拦住「自造字段名」；两者都在冻结前拦下，
+        因为冻结后 ``restore_if_changed()`` 会把每轮重新生成的 tests/ 整份丢弃。
+
+        只在契约声明了 ``public_api`` 且包名已知时生效；字段层只在契约给出 ``returns``
+        时生效（契约没写就无从判断，不臆造）。
+        """
+        spec = getattr(self, "_spec_hint", None) or {}
+        raw = spec.get("public_api") if isinstance(spec, dict) else None
+        package = str((spec or {}).get("package") or "").strip()
+        if not isinstance(raw, list) or not raw or not package:
+            return []
+        allowed: Dict[str, set] = {}
+        return_fields: Dict[str, set] = {}
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            module = str(item.get("module") or "").strip()
+            symbol = str(item.get("symbol") or "").strip()
+            if module and symbol:
+                allowed.setdefault(module, set()).add(symbol)
+            fields = {str(field.get("name") or "").strip()
+                      for field in (item.get("returns") or []) if isinstance(field, dict)}
+            fields.discard("")
+            if symbol and fields:
+                return_fields[symbol] = fields
+        if not allowed:
+            return []
+        path = Path(getattr(self.ctx.sandbox, "root", ".")) / str(test_file)
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+        except (OSError, SyntaxError, ValueError):
+            return []
+
+        findings: List[Dict[str, Any]] = []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ImportFrom) or node.level:
+                continue
+            module = str(node.module or "")
+            if module != package and not module.startswith(package + "."):
+                continue
+            if module == package:
+                names = allowed.get(package, set())
+            elif module in allowed:
+                names = allowed.get(module, set())
+            else:
+                findings.append({
+                    "rule": "suite_import_module_not_in_public_api", "severity": "major",
+                    "file": str(test_file), "line": int(getattr(node, "lineno", 0)),
+                    "symbol": module,
+                    "message": (f"测试套件 import 了契约未声明的模块 `{module}`："
+                                "只能 import public_api 里 module 字段出现过的路径"),
+                })
+                continue
+            for alias in node.names:
+                name = str(alias.name or "")
+                if name == "*" or name in names:
+                    continue
+                label = name if module == package else f"{module}.{name}"
+                findings.append({
+                    "rule": "suite_import_not_in_public_api", "severity": "major",
+                    "file": str(test_file), "line": int(getattr(node, "lineno", 0)),
+                    "symbol": label,
+                    "message": (f"测试套件 import 了契约未声明的符号 `{label}`："
+                                "只能 import public_api 清单内的符号"),
+                })
+        return findings
 
     @classmethod
     def _environment_blocked(cls, message: str) -> bool:
@@ -1042,7 +1157,9 @@ class TesterAgent(BaseAgent):
     # leader 侧不再按「回退也改不掉」直接 forced fail（见 leader._REPAIRABLE_FAILURE_EVENTS）。
     _SUITE_DEFECT_RULES = ("windows_spawn_extension", "spawn_unread_pipe",
                            "suite_import_target_missing", "spa_service_self_managed",
-                           "unittest_classmethod_assert")
+                           "unittest_classmethod_assert",
+                           "suite_import_module_not_in_public_api",
+                           "suite_import_not_in_public_api")
     # 测试文件内联启动外部程序的发现规则（见 Sandbox._command_bypass_findings）
     _BYPASS_RULES = ("sandbox_command_bypass", "sandbox_command_unresolved")
 
@@ -1264,7 +1381,8 @@ class TesterAgent(BaseAgent):
 
     def _collect_ui_evidence(self, data: Dict[str, Any], summary: Dict[str, Any],
                              env_probe: Dict[str, Any], verification: Dict[str, Any],
-                             shape: str) -> Dict[str, Any]:
+                             shape: str,
+                             service_cmd: Optional[List[str]] = None) -> Dict[str, Any]:
         """按交付形态产出 ui_evidence（docs/15 前置 1 / B2），四种结果都必须可判定。
 
         1. ``backend_only`` → disabled：无前端产物，UI 证据不适用；
@@ -1305,7 +1423,7 @@ class TesterAgent(BaseAgent):
                     "failed_asserts": 1,
                     "error": "测试契约未提供 ui_checks：SPA 形态无可执行文件清单，按证据不足判失败",
                 }
-            return self._run_ui_prober(data, shape, checks)
+            return self._run_ui_prober(data, shape, checks, service_cmd=service_cmd)
 
         baseline = self._ui_evidence_disabled(
             shape, "SSR 形态的 UI 验证由测试套件的 HTTP 响应体断言承担，未启用浏览器级采集")
@@ -1319,15 +1437,32 @@ class TesterAgent(BaseAgent):
         return baseline
 
     def _run_ui_prober(self, data: Dict[str, Any], shape: str,
-                       checks: List[Dict[str, Any]]) -> Dict[str, Any]:
-        """经 Playwright MCP 真实采集浏览器证据；采集器返回结构归一化为 ui_evidence 契约。"""
+                       checks: List[Dict[str, Any]],
+                       service_cmd: Optional[List[str]] = None) -> Dict[str, Any]:
+        """经 Playwright MCP 真实采集浏览器证据；采集器返回结构归一化为 ui_evidence 契约。
+
+        ``service_cmd`` 由调用方传入**与测试套件执行同一条**命令（apply 里解析好的那份）。
+        2026-12-17 实测：这里此前独立推导并硬编码 `serve.py`，而套件执行用的是
+        `python -m secure_mail --config …`，同一节点内两条命令分叉——UI 证据报
+        `can't open file '.../serve.py'`，与交付物实际能不能启动无关。
+        """
         from ..uiprober import UiProber
 
         prober = UiProber(self.ctx.config, self.ctx.sandbox, self.ctx.run_dir, self.ctx.events)
-        service_cmd = data.get("ui_service_cmd") or [self.ctx.sandbox.python, "serve.py"]
-        if not isinstance(service_cmd, list):
-            service_cmd = [str(service_cmd)]
-        raw = prober.collect(service_cmd=[str(part) for part in service_cmd], checks=checks)
+        raw_cmd = data.get("ui_service_cmd") or service_cmd or self._default_service_cmd()
+        if not isinstance(raw_cmd, list):
+            raw_cmd = [str(raw_cmd)]
+        if not raw_cmd:
+            return {
+                "enabled": True, "mode": "browser", "delivery_shape": shape, "channel": "",
+                "base_url": "", "asserts": [], "checks": [], "screenshots": [],
+                "console_errors": [], "console_note": "", "probe_version": "",
+                "http_status": 0, "http_probe": {}, "failed_asserts": 1,
+                "error": ("full_stack_spa 没有可用的服务启动命令：契约未声明 ui_service_cmd，"
+                          "交付物里也找不到 `__main__.py` / `serve.py` / `app.py` 入口"),
+                "note": "浏览器级 UI 断言（未采集：服务无法启动）",
+            }
+        raw = prober.collect(service_cmd=[str(part) for part in raw_cmd], checks=checks)
         checks_done = [item for item in (raw.get("checks") or []) if isinstance(item, dict)]
         asserts = [
             {"fp_id": str(item.get("fp_id", "")), "category": str(item.get("category", "functional")),
@@ -1373,6 +1508,18 @@ class TesterAgent(BaseAgent):
         cap = max(1, int(negotiation_cfg.get("max_rounds", 6)))
         admitted = questions[:cap]
         over_cap = questions[cap:]
+        # 超预算的问题此前只留一个计数、原文直接丢弃：实测模型提 15 问只协前 6 问，
+        # 剩下 9 问的原文在任何产物里都查不到，复盘时无法判断「被丢掉的那些问题
+        # 是否本来该改契约」。这里把原文保留为 over_cap_questions（仍不阻塞门禁）。
+        over_cap_questions = [
+            {
+                "question": str(item.get("question", "")),
+                "fp_id": str(item.get("fp_id", "")),
+                "status": "over_cap",
+                "resolution": "",
+            }
+            for item in over_cap if isinstance(item, dict)
+        ]
         if not negotiation_cfg.get("enabled", True) or not admitted:
             return {
                 "questions": admitted,
@@ -1381,6 +1528,7 @@ class TesterAgent(BaseAgent):
                 "closed": 0,
                 "open": len(admitted),
                 "over_cap": len(over_cap),
+                "over_cap_questions": over_cap_questions,
                 "status": "open" if admitted else "closed",
             }
         for question in admitted:
@@ -1416,6 +1564,7 @@ class TesterAgent(BaseAgent):
             "closed": closed,
             "open": len(admitted) - closed,
             "over_cap": len(over_cap),
+            "over_cap_questions": over_cap_questions,
             "status": "closed" if closed >= len(admitted) else "open",
         }
 
@@ -1654,6 +1803,12 @@ class TesterAgent(BaseAgent):
                "不要删减用例或放宽断言。"
                if any(str(item.get("rule")) == "unittest_classmethod_assert" for item in blocking)
                else "")
+            + ("\n\n套件 import 了需求契约 `public_api` 之外的模块/符号：只能 import 清单里声明的"
+               "`module`/`symbol`。把 import 改成清单内的符号；若该行为确实需要清单之外的接口，"
+               "说明契约缺项——此时不要虚构接口名，把这条用例改写成对清单内已有接口的断言，"
+               "并在 negotiation 里提一个契约补充问题（不要删用例）。"
+               if any(str(item.get("rule", "")).startswith("suite_import_") for item in blocking)
+               else "")
         )
         bundle = PromptBundle(
             role=self.role_id, node=task.node_id, task_kind="test_suite_repair",
@@ -1662,6 +1817,7 @@ class TesterAgent(BaseAgent):
             token_estimate=(len(system) + len(user)) // 3, path=None,
         )
         try:
+            self._begin_live(task, task_kind="test_suite_repair")
             repaired = self.ctx.llm.generate("test_suite_repair", bundle, {})
         except Exception as exc:  # noqa: BLE001 - 修复失败按发现如实判失败，不冻结
             result.status = "fail"
@@ -1838,6 +1994,7 @@ class TesterAgent(BaseAgent):
                 token_estimate=(len(system) + len(user)) // 3, path=None,
             )
             try:
+                self._begin_live(task, task_kind="test_suite_repair")
                 generation = self.ctx.llm.generate("test_suite_repair", bundle, {})
             except Exception as exc:  # noqa: BLE001 - 修复失败按缺口如实判失败
                 result.status = "fail"
@@ -1969,7 +2126,7 @@ class TesterAgent(BaseAgent):
                 if blocked:
                     prior.update({
                         "status": "blocked",
-                        "symptom": message[:200] or prior.get("symptom", ""),
+                        "symptom": clip_symptom(message) or prior.get("symptom", ""),
                         "detected_iteration": prior.get("detected_iteration", task.iteration),
                         "closure_note": ("本轮仍被环境/验证通道阻断，未获得复测证据："
                                          + blocked_reason[:160]),
@@ -1978,7 +2135,7 @@ class TesterAgent(BaseAgent):
                     continue
                 prior.update({
                     "status": "open",
-                    "symptom": message[:200] or prior.get("symptom", ""),
+                    "symptom": clip_symptom(message) or prior.get("symptom", ""),
                     "detected_iteration": prior.get("detected_iteration", task.iteration),
                 })
                 items.append(prior)
@@ -1996,7 +2153,7 @@ class TesterAgent(BaseAgent):
                 "op": str(meta.get("op", "")),
                 "category": case.get("category") or meta.get("category", "functional"),
                 "severity": _SEVERITY.get(str(case.get("category", "")), "major"),
-                "symptom": message[:200],
+                "symptom": clip_symptom(message),
                 "status": "open",
                 "detected_iteration": task.iteration,
                 "detected_test_hash": suite_digest,

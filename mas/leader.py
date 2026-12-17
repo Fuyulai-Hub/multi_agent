@@ -43,10 +43,11 @@ from .events import EventLog
 from .experience import Experience, ExperienceLibrary
 from .expr import evaluate
 from .llm import LLMClient
+from .live import LiveStreamWriter
 from .projectdocs import collect_project_docs, render_section
 from .prompts import PromptBuilder
 from .sandbox import Sandbox
-from .schemas import AgentContext, AgentResult, NodeTask
+from .schemas import AgentContext, AgentResult, NodeTask, clip_symptom
 from .skills import build_tool_schema, list_skills, load_run_facts, run_skill_script
 from .verifier import (
     TestVerifier, VerificationError, bind_run_secret, code_tree_hash,
@@ -493,6 +494,23 @@ class Leader:
             # 项目指令文本不重扫：以检查点保存的内容为准，保证续跑前后 Prompt 一致
             prompts.project_docs_text = str(resume_state.get("project_docs_text") or "")
         llm = LLMClient(self.config)
+        # 实时输出（mas/live.py）：把流式生成的增量落到 run_dir/llm_live.jsonl，面板按
+        # 字节偏移增量读，对话气泡里就能边跑边看模型在写什么。runtime.live_output.enabled
+        # 可关（默认开）；关闭时 llm.live 保持 None，所有请求路径与改造前逐字节一致。
+        # 写入器是惰性的（首个 start() 才建文件），因此这里构造不会给提前返回的运行
+        # （如输入校验失败）留下空文件。
+        live_cfg = dict(self.config.runtime.get("live_output") or {})
+        live_writer = None
+        if bool(live_cfg.get("enabled", True)):
+            try:
+                live_writer = LiveStreamWriter(
+                    run_dir,
+                    flush_interval=float(live_cfg.get("flush_interval", 0.25) or 0),
+                    max_chars=int(live_cfg.get("max_chars", 200_000) or 0),
+                )
+            except (TypeError, ValueError):     # 配置写错只降级，不让运行起不来
+                live_writer = None
+        llm.live = live_writer
         # 立即终止（docs/41）：把取消信号下沉到 LLM 层。节点内的流式读取/重试退避/
         # 请求入口发现信号即抛 RunCanceledError，由下方状态机的 except 捕获后直接走
         # 既有取消收尾——不再等当前节点（可达数百秒的 LLM 调用）执行完毕。
@@ -520,7 +538,9 @@ class Leader:
 
         # function calling：默认不装配（tools=None，行为与原先完全一致）；
         # llm.tools_enabled=true 时从 MCP 服务拉取工具清单，供 Agent 生成时调用。
-        tool_runner = self._build_tool_runner(events)
+        # 传入 sandbox/run_dir：runtime.edit_tools.enabled=true 时额外注册修复轮
+        # 增量编辑工具（sandbox 为 None 的既有调用点行为不变）。
+        tool_runner = self._build_tool_runner(events, sandbox=sandbox, run_dir=run_dir)
         ctx.tools = tool_runner
 
         # ---------------------------------------------------------------- 存量基线（brownfield）
@@ -608,13 +628,20 @@ class Leader:
             try:
                 source_kind = "text" if as_text else "file"
                 candidate: Optional[Path] = None if as_text else self._requirement_path(requirement)
-                if candidate is not None and sources.classify_source(requirement) == "feishu":
-                    req_title, req_text = sources.fetch_feishu_document(requirement, self.config)
+                # 飞书链接输入（docs/16 的 03 文档）：文字/文件入口同口径——前端对话框粘贴
+                # 链接（as_text=True，candidate=None）原先绕过本分支被当成普通文字需求；
+                # 链接附带辅助说明时先拆出链接，其余文字作为「用户补充说明」拼到正文末尾。
+                local_file = candidate is not None and candidate.exists() and candidate.is_file()
+                feishu_url, aux_text = (None, "") if local_file else sources.split_feishu_input(requirement)
+                if feishu_url is not None:
+                    req_title, req_text = sources.fetch_feishu_document(feishu_url, self.config)
+                    if aux_text:
+                        req_text = f"{req_text.rstrip()}\n\n## 用户补充说明\n{aux_text}"
                     source_kind = "feishu"
                     events.emit(
                         "input_source_fetched", agent="leader",
                         payload={"source": "feishu", "title": req_title, "chars": len(req_text),
-                                 "run_id": run_id},
+                                 "auxiliary_chars": len(aux_text), "run_id": run_id},
                     )
                 elif candidate is not None and sources.file_backend(candidate, self.config) != "text":
                     if not candidate.exists():
@@ -785,6 +812,10 @@ class Leader:
         finally:
             if tool_runner is not None:
                 tool_runner.close()
+            # 实时通道收尾：仍开着的调用按「中断」落 end 行，句柄及时释放。
+            # 放在 finally 里是因为取消/异常都要走到（进程被杀时面板按「无 end」显示中断）。
+            if live_writer is not None:
+                live_writer.close()
             # 注册表注销（正常/异常/取消都经此；幂等）。Redis 后端另有 TTL 兜底，
             # 进程被杀未走到 finally 时心跳到期自动清除。
             if registry is not None:
@@ -1621,7 +1652,7 @@ class Leader:
             test_ref = str(failure.get("test") or "")
             if not test_ref:
                 continue
-            symptom = str(failure.get("message") or "")[:200]
+            symptom = clip_symptom(failure.get("message") or "")
             prior = by_test.get(test_ref)
             if prior is None:
                 bug = {
@@ -1916,21 +1947,26 @@ class Leader:
 
         return consult
 
-    def _build_tool_runner(self, events: EventLog):
+    def _build_tool_runner(self, events: EventLog, *, sandbox: Any = None, run_dir: Any = None):
         """按配置装配 function calling 工具执行器（默认关闭，返回 None）。
 
-        两条装配来源，同时启用时并存于同一个 ToolRunner：
+        三条装配来源，同时启用时并存于同一个 ToolRunner：
         - ``llm.tools_enabled``：从 config/mcp.yaml 的 enabled 服务拉取 tools/list 转 OpenAI
           schema，并按 inputs.yaml 的 websearch.enabled 注册本地 ``web_search`` 执行器；
         - ``runtime.skills``（enabled=true 且 tools_enabled=true）：把声明了 ``tool.script``
           的技能注册为 ``skill_<id>`` 工具，模型调用时由沙箱执行技能自带脚本（mas/skills.py）。
+        - ``runtime.edit_tools``（enabled=true）：注册 ``read_file`` / ``list_files`` /
+          ``edit_file``，供 optimize 修复轮做增量改动（mas/edit_tools.py）。
 
+        ``sandbox`` 缺省（既有调用点与测试）时不装配 edit 工具，其余行为逐字节不变。
         单个 MCP 服务不可用只跳过该服务；未注册到任何工具时降级为无工具运行。
         """
         llm_tools = bool(self.config.llm.get("tools_enabled", False))
         skills_cfg = dict(self.config.runtime.get("skills") or {})
         skill_tools = bool(skills_cfg.get("enabled", False)) and bool(skills_cfg.get("tools_enabled", False))
-        if not llm_tools and not skill_tools:
+        edit_cfg = dict(self.config.runtime.get("edit_tools") or {})
+        edit_tools = bool(edit_cfg.get("enabled", False)) and sandbox is not None
+        if not llm_tools and not skill_tools and not edit_tools:
             return None
         from .toolrunner import ToolRunner
 
@@ -1943,6 +1979,7 @@ class Leader:
                 if static:
                     runner.register_static(static)
             skill_count = self._register_skill_tools(runner, events)
+            edit_count = self._register_edit_tools(runner, events, sandbox, run_dir) if edit_tools else 0
             if not runner.schemas:
                 events.emit(
                     "tool_runner_empty", agent="leader", severity="warning",
@@ -1954,7 +1991,7 @@ class Leader:
                 return None      # 无工具可用：降级为无工具运行，避免空 tools 下发干扰端点
             events.emit(
                 "tool_runner_ready", agent="leader",
-                payload={"tools": len(runner.schemas), "skills": skill_count},
+                payload={"tools": len(runner.schemas), "skills": skill_count, "edit_tools": edit_count},
             )
         except Exception as exc:  # noqa: BLE001 - 工具装配失败降级为无工具运行
             events.emit(
@@ -1964,6 +2001,41 @@ class Leader:
             runner.close()
             return None
         return runner
+
+    def _register_edit_tools(self, runner: Any, events: EventLog,
+                             sandbox: Any, run_dir: Any) -> int:
+        """注册修复轮增量编辑工具（read_file / list_files / edit_file）。
+
+        会话挂在 ``runner.edit_session`` 上：Agent 在生成前 ``reset()``，节点收尾时从
+        ``touched`` 取宿主落盘事实填 ``code_manifest.files``——不采信模型自报的文件清单。
+
+        受保护路径惰性解析：装配时基线清单可能尚未导入沙箱（``--base`` 在本方法之后
+        才复制），故每次 edit 都重新读清单，绝不用装配期的快照判保护。
+        """
+        from . import baseline as baseline_io
+        from .edit_tools import EditSession
+
+        cfg = dict(self.config.runtime.get("edit_tools") or {})
+
+        def _protected() -> Any:
+            manifest = baseline_io.load_manifest(run_dir) if run_dir is not None else None
+            return (manifest or {}).get("test_files") or []
+
+        session = EditSession(
+            sandbox,
+            protected_provider=_protected,
+            events=events,
+            read_max_chars=int(cfg.get("read_max_chars", 24000) or 0),
+            list_max_items=int(cfg.get("list_max_items", 200) or 200),
+        )
+        count = session.register(runner)
+        runner.edit_session = session
+        events.emit(
+            "edit_tools_registered", agent="leader",
+            payload={"tools": ["read_file", "list_files", "edit_file"],
+                     "read_max_chars": session.read_max_chars},
+        )
+        return count
 
     def _register_skill_tools(self, runner: Any, events: EventLog) -> int:
         """把声明了 ``tool.script`` 的技能注册为可调用工具，返回注册数量。
@@ -2372,7 +2444,7 @@ class Leader:
                 key = (str(payload.get("fp_id", "")), str(payload.get("category", "functional")))
                 record = bug_patterns.setdefault(key, {
                     "fp_id": payload.get("fp_id", ""), "category": payload.get("category", "functional"),
-                    "op": payload.get("op", ""), "symptom": str(payload.get("symptom", ""))[:120],
+                    "op": payload.get("op", ""), "symptom": clip_symptom(payload.get("symptom", ""), 400),
                     "fix_strategy": "", "count": 0, "refs": [],
                 })
                 record["count"] += 1

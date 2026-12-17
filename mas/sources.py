@@ -39,6 +39,8 @@ __all__ = [
     "MAX_UPLOAD_BYTES",
     "MAX_IMAGES",
     "classify_source",
+    "extract_feishu_url",
+    "split_feishu_input",
     "load_inputs",
     "file_backend",
     "extract_text",
@@ -116,6 +118,36 @@ def classify_source(value: str, *, as_text: bool = False) -> str:
             return "feishu"
         return "url"
     return "file"
+
+
+_FEISHU_URL_RE = re.compile(r"https?://[^\s<>\"'，,。；;、（）()\[\]【】]+", re.IGNORECASE)
+
+
+def extract_feishu_url(text: str) -> Optional[str]:
+    """从用户输入（可含辅助说明文字）中提取第一个飞书文档链接；无则返回 None。
+
+    链接后直接跟中文说明（如「https://x.feishu.cn/docx/ID，按文档实现」）时，正则按标点
+    截断，避免把说明文字拼进 document token（token 含中文请求必 404）。
+    """
+    for match in _FEISHU_URL_RE.finditer(str(text or "")):
+        candidate = match.group(0).rstrip(".,;:!?")
+        if classify_source(candidate) == "feishu":
+            return candidate
+    return None
+
+
+def split_feishu_input(text: str) -> Tuple[Optional[str], str]:
+    """拆分「飞书链接 + 辅助文本」输入，返回 ``(url, auxiliary_text)``。
+
+    无飞书链接返回 ``(None, 原文)``；仅链接返回 ``(url, "")``；链接带说明时把链接剔除，
+    其余文字去除首尾标点/空白作为辅助文本（由调用方拼进需求正文，不丢用户要求）。
+    """
+    raw = str(text or "").strip()
+    url = extract_feishu_url(raw)
+    if url is None:
+        return None, raw
+    rest = re.sub(r"\s+", " ", raw.replace(url, " ", 1)).strip(" \t\r\n，,。.；;：:、-—")
+    return url, rest
 
 
 def file_backend(path: Path, config: Optional[SystemConfig] = None) -> str:

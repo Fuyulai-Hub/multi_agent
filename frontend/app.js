@@ -65,7 +65,8 @@ document.querySelectorAll(".tab").forEach((btn) => {
 async function loadRuns() {
   const res = await fetch(API_BASE + "/api/runs");
   state.runs = await res.json();
-  renderChat();   // 对话区里运行记录的状态随列表一起刷新
+  syncLiveStreams();   // 页面刷新后仍在跑的运行：接上实时输出并纳入轮询
+  renderChat();        // 对话区里运行记录的状态随列表一起刷新
   const ul = $("#runs");
   ul.innerHTML = "";
   if (!state.runs.length) {
@@ -95,6 +96,34 @@ async function loadRuns() {
 /* 一条用户消息 + 一条对应的运行记录气泡；点击气泡跳转该运行详情 */
 const chatMessages = [];
 
+/* 把「仍在运行」的记录接进实时通道：页面刷新、换标签页、或别人发起的运行都能续上。
+   已完成的运行不接（历史输出在运行详情的「思考过程」里看），避免无谓的请求。
+   对话区是会话级的（刷新后清空），所以同时补一条气泡——否则刷新后正在跑的运行
+   就没有地方显示实时输出了。 */
+function syncLiveStreams() {
+  let added = false;
+  state.runs.forEach((run) => {
+    if (run.finished !== false) return;
+    if (!liveStreams.has(run.run_id)) {
+      liveStreams.set(run.run_id, {
+        offset: 0, calls: new Map(), finished: false, loading: false, expanded: true,
+      });
+      if (!chatMessages.some((m) => m.kind === "run" && m.runId === run.run_id)) {
+        chatMessages.push({ kind: "run", runId: run.run_id, ts: new Date(), restored: true });
+        added = true;
+      }
+    }
+    activeRuns.add(run.run_id);
+  });
+  // docs/57：刷新后已完成运行的对话气泡消失（只剩运行记录）→ 没有会话时把最近一次运行
+  // 以「已接回」气泡放回对话区，原文用运行标题顶上；运行详情仍可从气泡按钮进入。
+  if (!chatMessages.length && state.runs.length) {
+    chatMessages.push({ kind: "run", runId: state.runs[0].run_id, ts: new Date(), restored: true });
+    added = true;
+  }
+  return added;
+}
+
 function pushChatMessage(text, runId, images = []) {
   chatMessages.push({ kind: "user", text, ts: new Date(), images });
   chatMessages.push({ kind: "run", runId, ts: new Date() });
@@ -105,13 +134,234 @@ function fmtTime(d) {
   return d.toTimeString().slice(0, 8);
 }
 
+/* ---------------- 模型实时输出（对话气泡内的可折叠块） ----------------
+   数据来自 GET /api/run/live（按字节偏移增量读 run_dir/llm_live.jsonl）。
+   渲染原则：**只重绘内容，不重建 DOM**——流式输出每秒都在变，若整块 innerHTML 重写，
+   用户展开的折叠面板会瞬间合上、滚动位置也会被重置。因此：
+   ① 首次见到某个 run 时才搭骨架（buildLiveSkeleton），之后只 updateLiveBlock；
+   ② 展开/收起由 <details> 原生状态持有，代码只记一个 map 供重绘后恢复；
+   ③ 用户往上翻看历史时不再自动滚到底（跟随只在贴底时生效）。 */
+const liveStreams = new Map();     // runId -> { offset, calls: Map(callId -> call), finished, loading, expanded }
+const liveOpen = new Map();        // `${runId}#${callId}` -> bool（每块当前是否展开）
+
+const LIVE_STATUS = {
+  streaming: { label: "生成中", cls: "running" },
+  ok: { label: "已完成", cls: "done" },
+  error: { label: "出错", cls: "fail" },
+  canceled: { label: "已中断", cls: "canceled" },
+  interrupted: { label: "中断", cls: "canceled" },
+};
+
+/* 单块最多渲染的字符数：一次 6 万 token 的生成有数十万字符，整块塞进 DOM 会让
+   浏览器排版卡死。超出部分只显示「还有 N 字符」，完整内容在运行详情的「思考过程」里。 */
+const LIVE_RENDER_LIMIT = 6000;
+
+function liveKey(runId, callId) {
+  return `${runId}#${callId}`;
+}
+
+function clipLive(text) {
+  const str = String(text ?? "");
+  return str.length > LIVE_RENDER_LIMIT
+    ? { text: str.slice(-LIVE_RENDER_LIMIT), hidden: str.length - LIVE_RENDER_LIMIT }
+    : { text: str, hidden: 0 };
+}
+
+function liveHeadText(call) {
+  const who = [call.agent, call.node].filter(Boolean).join("@") || call.task_kind || "模型调用";
+  const title = call.title && call.title !== call.node ? ` · ${call.title}` : "";
+  return `${who}${title}`;
+}
+
+function liveCallSummary(call) {
+  const parts = [];
+  if (call.reasoning) parts.push(`思考 ${call.reasoning.length} 字`);
+  if (call.output) parts.push(`输出 ${call.output.length} 字`);
+  if ((call.tools || []).length) parts.push(`工具 ${call.tools.join("、")}`);
+  return parts.join(" · ") || "等待首字…";
+}
+
+/* 首次为某个 run 建骨架（之后只做局部更新，不再重建）。 */
+function buildLiveSkeleton(runId) {
+  const box = $(`#chat-messages .live-stream[data-run="${CSS.escape(runId)}"]`);
+  if (!box) return;
+  const stream = liveStreams.get(runId);
+  if (!stream) return;
+  box.innerHTML = Array.from(stream.calls.values())
+    .map((call) => `<details class="live-call" data-call="${call.call_id}">
+      <summary>
+        <span class="live-dot"></span>
+        <span class="live-who"></span>
+        <span class="live-badge badge"></span>
+        <span class="live-meta"></span>
+      </summary>
+      <div class="live-body">
+        <div class="live-section live-reasoning"><h5>思考链</h5><pre></pre><span class="live-clip" hidden></span></div>
+        <div class="live-section live-output"><h5>模型输出</h5><pre></pre><span class="live-clip" hidden></span></div>
+        <div class="live-error" hidden></div>
+      </div>
+    </details>`)
+    .join("");
+  box.querySelectorAll("details.live-call").forEach((el) => {
+    const key = liveKey(runId, el.dataset.call);
+    // 恢复展开态（代码赋值不触发 toggle 事件，用户手动的展开/收起不会被打乱）
+    el.open = !!liveOpen.get(key);
+    updateLiveCall(el, stream.calls.get(Number(el.dataset.call)), runId);
+  });
+}
+
+/* 只改文本与类名，不动 DOM 结构——展开态与滚动位置天然保持。 */
+function updateLiveCall(el, call, runId) {
+  if (!call) return;
+  const status = LIVE_STATUS[call.status] || LIVE_STATUS.streaming;
+  el.dataset.status = call.status;
+  el.querySelector(".live-who").textContent = liveHeadText(call);
+  const badge = el.querySelector(".live-badge");
+  badge.className = `live-badge badge ${status.cls}`;
+  badge.textContent = call.retrying ? "重试中" : status.label;
+  el.querySelector(".live-meta").textContent = liveCallSummary(call);
+
+  const render = (selector, text) => {
+    const section = el.querySelector(selector);
+    if (!section) return;
+    const clipped = clipLive(text);
+    section.hidden = !clipped.text;
+    if (!clipped.text) return;
+    const pre = section.querySelector("pre");
+    pre.textContent = clipped.text;
+    const note = section.querySelector(".live-clip");
+    if (note) {
+      note.textContent = clipped.hidden ? `…已省略前 ${clipped.hidden} 字符（完整内容见运行详情「思考过程」）` : "";
+      note.hidden = !clipped.hidden;
+    }
+  };
+  render(".live-reasoning", call.reasoning);
+  render(".live-output", call.output);
+
+  const errorBox = el.querySelector(".live-error");
+  const errors = (call.errors || []).filter(Boolean);
+  errorBox.hidden = !errors.length;
+  errorBox.textContent = errors.join("\n");
+  // 生成中：内容区自动贴底（仅当用户没有手动往上翻）
+  if (call.status === "streaming") {
+    el.querySelectorAll(".live-section pre").forEach((pre) => {
+      if (pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40) pre.scrollTop = pre.scrollHeight;
+    });
+  }
+}
+
+function updateLiveStream(runId) {
+  const box = $(`#chat-messages .live-stream[data-run="${CSS.escape(runId)}"]`);
+  const stream = liveStreams.get(runId);
+  if (!box || !stream) return;
+  const calls = Array.from(stream.calls.values());
+  const skeletonCount = box.querySelectorAll("details.live-call").length;
+  if (!calls.length) {
+    box.innerHTML = "";
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  // 逐块比对 call_id：新增调用就重建骨架（重建后按 liveOpen 恢复展开态），
+  // 否则只刷新文本——不重建就不打断用户正在看的那一块。
+  const rendered = Array.from(box.querySelectorAll("details.live-call")).map((el) => el.dataset.call);
+  const sameShape = rendered.length === calls.length
+    && calls.every((call) => rendered.includes(String(call.call_id)));
+  if (!sameShape) {
+    buildLiveSkeleton(runId);
+  } else {
+    box.querySelectorAll("details.live-call").forEach((el) => {
+      updateLiveCall(el, stream.calls.get(Number(el.dataset.call)), runId);
+    });
+  }
+  // 生成中：对话区贴底时自动滚到最新调用块（用户主动上翻时不打扰）
+  const streaming = calls.some((c) => c.status === "streaming");
+  const chatBox = $("#chat-messages");
+  if (streaming && chatBox) {
+    const nearBottom = chatBox.scrollHeight - chatBox.scrollTop - chatBox.clientHeight < 120;
+    if (nearBottom) chatBox.scrollTop = chatBox.scrollHeight;
+  }
+}
+
+/* 拉一次增量：服务端只回 offset 之后新写出的行，本地把增量**累加**进已有调用。
+   注意不能整体覆盖——服务端每次只给「本次新增的片段」，覆盖会把已显示的内容清掉。 */
+async function fetchLive(runId) {
+  const stream = liveStreams.get(runId);
+  if (!stream || stream.loading) return;
+  stream.loading = true;
+  try {
+    const res = await fetch(API_BASE + `/api/run/live?id=${encodeURIComponent(runId)}&offset=${stream.offset}`);
+    if (!res.ok) return;
+    const data = await res.json();
+    stream.offset = data.offset ?? stream.offset;
+    stream.finished = !!data.run_finished && !data.unfinished;
+    (data.calls || []).forEach((call) => {
+      const prev = stream.calls.get(call.call_id);
+      if (!prev) {
+        stream.calls.set(call.call_id, {
+          ...call,
+          reasoning: call.reasoning || "",
+          output: call.output || "",
+          tools: [...(call.tools || [])],
+          errors: [...(call.errors || [])],
+        });
+      } else {
+        prev.reasoning += call.reasoning || "";
+        prev.output += call.output || "";
+        (call.tools || []).forEach((t) => { if (!prev.tools.includes(t)) prev.tools.push(t); });
+        (call.errors || []).forEach((e) => { if (!prev.errors.includes(e)) prev.errors.push(e); });
+        // 状态与元信息以最新一次为准（start 行会被重读，元信息可能补齐）
+        ["status", "retrying", "agent", "node", "title", "task_kind", "iteration", "model",
+         "chars", "dropped"].forEach((k) => {
+          if (call[k] !== undefined && call[k] !== null && call[k] !== "") prev[k] = call[k];
+        });
+      }
+      const key = liveKey(runId, call.call_id);
+      if (!liveOpen.has(key)) {
+        // 默认态：生成中自动展开（要看的就是它），已收尾的调用收起（避免一次运行几十次
+        // 调用把气泡撑成几米长）。之后一律以用户手动操作为准。
+        liveOpen.set(key, call.status === "streaming");
+      }
+    });
+    updateLiveStream(runId);
+  } catch {
+    /* 实时通道是旁路：拉取失败不打断主界面，下个轮询周期再试 */
+  } finally {
+    stream.loading = false;
+  }
+}
+
+/* 用户切换某个 run 的「全部展开 / 全部收起」。 */
+function setLiveExpanded(runId, expanded) {
+  const stream = liveStreams.get(runId);
+  if (!stream) return;
+  stream.expanded = expanded;
+  stream.calls.forEach((call) => liveOpen.set(liveKey(runId, call.call_id), expanded));
+  document
+    .querySelectorAll(`#chat-messages .live-stream[data-run="${CSS.escape(runId)}"] details.live-call`)
+    .forEach((el) => { el.open = expanded; });
+}
+
+function liveStreamHtml(runId) {
+  const stream = liveStreams.get(runId);
+  const hasCalls = stream && stream.calls.size > 0;
+  const tools = hasCalls
+    ? `<button type="button" class="live-toggle" data-run="${escapeHtml(runId)}" data-expand="1"
+         title="展开本次运行所有模型调用的实时输出">展开全部</button>
+       <button type="button" class="live-toggle" data-run="${escapeHtml(runId)}" data-expand="0"
+         title="收起本次运行所有模型调用的实时输出">收起全部</button>`
+    : "";
+  return `<div class="live-stream" data-run="${escapeHtml(runId)}"${hasCalls ? "" : " hidden"}></div>
+    ${hasCalls ? `<div class="live-tools">${tools}</div>` : ""}`;
+}
+
 function renderChat() {
   const box = $("#chat-messages");
   if (!chatMessages.length) {
     box.innerHTML = '<div class="empty" style="height:80px">暂无对话，输入需求后按 Enter 发送</div>';
     return;
   }
-  box.innerHTML = chatMessages
+  const html = chatMessages
     .map((m) => {
       if (m.kind === "user") {
         const imgs = (m.images || []).length
@@ -131,20 +381,37 @@ function renderChat() {
       const meta = run
         ? `${run.steps ?? 0} 步 · ${run.rollbacks ?? 0} 回退 · ${run.bugs_total ?? 0} 缺陷${run.duration_s != null ? " · " + run.duration_s + "s" : ""}`
         : "已提交，等待流水线启动…";
-      return `<div class="msg run-msg" data-run="${escapeHtml(m.runId)}" title="点击查看该次任务的执行情况与思考链路">
+      // 刷新后补回的气泡没有用户消息原文：用运行标题顶上，并标注是恢复的会话
+      const title = m.restored && run && run.requirement_title
+        ? `<div class="msg-title">${escapeHtml(run.requirement_title)}</div>`
+        : "";
+      return `<div class="msg run-msg" data-run="${escapeHtml(m.runId)}">
         <div class="bubble">
           <div class="msg-head">
             <span class="badge ${running ? "running" : canceled ? "canceled" : "done"}">${running ? "进行中" : canceled ? "已终止" : "已完成"}</span>
             ${run && run.verdict && !canceled ? `<span class="badge ${run.verdict === "pass" ? "pass" : "fail"}">${run.verdict === "pass" ? "通过" : "未通过"}</span>` : ""}
             <code>${escapeHtml(m.runId)}</code>
+            ${m.restored ? '<span class="msg-restored" title="页面刷新后自动接回的运行（原文不在本会话里）">已接回</span>' : ""}
           </div>
+          ${title}
           <div class="msg-meta">${escapeHtml(meta)}</div>
-          <div class="msg-link">查看执行情况与思考链路 →</div>
+          ${liveStreamHtml(m.runId)}
+          <div class="msg-actions">
+            <button type="button" class="msg-link" data-run="${escapeHtml(m.runId)}"
+              title="查看该次任务的执行情况与思考链路">查看执行情况与思考链路 →</button>
+          </div>
         </div>
         <span class="msg-time">${fmtTime(m.ts)}</span>
       </div>`;
     })
     .join("");
+  // 整块重绘后把已加载的实时内容重新灌回骨架（否则轮询会把它清空）
+  const keepBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
+  box.innerHTML = html;
+  chatMessages.forEach((m) => {
+    if (m.kind === "run" && liveStreams.has(m.runId)) updateLiveStream(m.runId);
+  });
+  if (keepBottom) box.scrollTop = box.scrollHeight;
 }
 
 $("#chat-messages").addEventListener("click", (ev) => {
@@ -153,9 +420,26 @@ $("#chat-messages").addEventListener("click", (ev) => {
     window.open(img.src, "_blank");   // dataUrl 直接在新标签页放大查看
     return;
   }
+  // 「展开全部 / 收起全部」：只动实时输出块，不跳转运行详情
+  const toggle = ev.target.closest(".live-toggle");
+  if (toggle && toggle.dataset.run) {
+    setLiveExpanded(toggle.dataset.run, toggle.dataset.expand === "1");
+    return;
+  }
+  // 气泡里点折叠块本身不跳转（否则正在看输出时一点就跳走）
+  if (ev.target.closest("details.live-call")) return;
   const el = ev.target.closest(".run-msg");
   if (el && el.dataset.run) selectRun(el.dataset.run);
 });
+
+/* 记住用户手动展开/收起的块：轮询重绘后据此恢复，而不是一律按默认态。 */
+$("#chat-messages").addEventListener("toggle", (ev) => {
+  const el = ev.target;
+  if (!el.matches || !el.matches("details.live-call")) return;
+  const streamBox = el.closest(".live-stream");
+  if (!streamBox) return;
+  liveOpen.set(liveKey(streamBox.dataset.run, el.dataset.call), el.open);
+}, true);
 
 const renderCache = { runId: null, key: "" };
 
@@ -1022,6 +1306,9 @@ async function startRun() {
       return;
     }
     $("#new-requirement").value = "";                 // 发送后清空输入框
+    liveStreams.set(data.run_id, {
+      offset: 0, calls: new Map(), finished: false, loading: false, expanded: true,
+    });
     pushChatMessage(upload ? `［上传文档］${upload.name}` : requirement, data.run_id, images);
     state.upload = null;
     state.images = [];
@@ -1048,6 +1335,17 @@ function startPolling() {
   pollTimer = setInterval(pollTick, 1500);
 }
 
+/* 实时输出跟随轮询：只对「还没收尾」的 run 拉增量。
+   已完成且没有未收尾调用的运行不再请求（内容已经拿全了）。 */
+async function pollLive() {
+  const jobs = [];
+  for (const [runId, stream] of liveStreams) {
+    if (stream.finished) continue;
+    jobs.push(fetchLive(runId));
+  }
+  await Promise.all(jobs);
+}
+
 async function pollTick() {
   await loadRuns();   // 列表里的"进行中 / 已完成 / 已终止"随轮询刷新
   for (const runId of Array.from(activeRuns)) {
@@ -1065,8 +1363,9 @@ async function pollTick() {
       }
     }
   }
+  await pollLive();                                     // 对话气泡里的模型实时输出
   if (state.selectedRun) await selectRun(state.selectedRun);   // 刷新当前查看详情（含思考链路）
-  if (!activeRuns.size && pollTimer) {
+  if (!activeRuns.size && [...liveStreams.values()].every((s) => s.finished) && pollTimer) {
     clearInterval(pollTimer);
     pollTimer = null;
   }
@@ -1457,4 +1756,7 @@ function renderMarkdown(md) {
 initLlmControls();
 refreshSkillsToggle();
 refreshWebsearchToggle();
-loadRuns();
+loadRuns().then(() => {
+  // 页面重开/刷新后：仍在运行的记录自动接上实时输出并开始轮询
+  if (activeRuns.size) startPolling();
+});

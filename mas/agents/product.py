@@ -18,7 +18,9 @@ from ..hidden import HiddenSuiteError, build_generation_prompt, create_hidden_su
 from ..intent import (
     DEFAULT_DELIVERY_SHAPE,
     DELIVERY_SHAPES,
+    SHAPE_STRICTNESS,
     classify_delivery_shape,
+    frontend_evidence,
     resolve_delivery_shape,
 )
 from ..llm import Generation
@@ -89,6 +91,18 @@ class ProductAgent(BaseAgent):
             "out_of_scope": [{"clause_id": "C-xx", "reason": "明确不做的原因（无则空数组）"}],
             "acceptance_criteria": [{"id": "AC-01", "description": "验收标准"}],
             "open_questions": [{"id": "Q-1", "question": "待澄清问题"}],
+            "public_api": [
+                {"module": "交付包顶层或子模块路径（如 pkg 或 pkg.core）",
+                 "symbol": "公开符号名", "kind": "class|function|constant",
+                 "signature": "参数顺序/个数/返回值（如 send_mail(sender, recipients, subject, body) -> OperationResult）",
+                 "purpose": "一句话用途",
+                 # 返回类型是对象时必填（框架校验）：测试按这些字段名断言，写错就永远失败。
+                 "returns": [{"name": "字段名", "type": "字段类型"}],
+                 # kind=class 时必填：测试会调用的方法（不含 _ 开头的私有方法）。
+                 "methods": [{"name": "方法名", "signature": "参数与返回", "returns": "返回值说明"}],
+                 # 会返回错误码时填写：多错误同时成立时在 when 里写明判定优先级。
+                 "errors": [{"code": "错误码字符串", "when": "触发条件与优先级"}]}
+            ],
             "metrics": {"function_points": 0},
         }
     }
@@ -197,6 +211,30 @@ class ProductAgent(BaseAgent):
                              "note": "项目指令文件 front-matter 声明的交付形态覆盖模型判定"},
                 )
             shape, source = declared, "project_doc"
+
+        # L3b 形态升格必须有需求原文证据（docs/58 §3.1）：
+        # 2026-12-17 智能安全邮箱实测——原文「浏览器/页面/前端/界面/web/HTML」出现次数
+        # 全为 0（只有 2 处「点击」），Product 仍以「环境已提供 playwright/browser UI」
+        # 为由把 backend 需求判成 full_stack_spa，于是整条流水线多出 SPA 测试、UI probe
+        # 与服务入口三项门禁，4 轮回退预算全耗在形态放大出来的复杂度上。
+        # 规则：模型申报的形态比原文证据更严格时，按原文证据降回 backend_only（环境能力
+        # 不是形态依据）；项目指令文件（declared）已在上方生效，不受本条约束。
+        requirement_text = str(context.get("requirement_text") or "")
+        if (source != "project_doc" and requirement_text.strip()
+                and SHAPE_STRICTNESS.get(shape, 0) > SHAPE_STRICTNESS[DEFAULT_DELIVERY_SHAPE]):
+            evidence = frontend_evidence(requirement_text)
+            if not evidence["sufficient"]:
+                self.ctx.events.emit(
+                    "intent_downgraded_without_evidence", agent=self.role_id,
+                    node=task.node_id, iteration=task.iteration, severity="warning",
+                    payload={"model_shape": shape, "applied_shape": DEFAULT_DELIVERY_SHAPE,
+                             "frontend_words": evidence["strong"],
+                             "explicit_patterns": evidence["explicit"],
+                             "note": ("需求原文没有浏览器前端证据（强信号词 <2 个且无显式"
+                                      "全栈句式），按纯后端形态交付；环境是否具备浏览器通道"
+                                      "不作为形态依据")},
+                )
+                shape, source = DEFAULT_DELIVERY_SHAPE, "no_frontend_evidence"
 
         spec["delivery_shape"] = shape
         spec["delivery_shape_source"] = source
@@ -449,6 +487,7 @@ class ProductAgent(BaseAgent):
             started = time.monotonic()
             try:
                 with budget_ctx:
+                    self._begin_live(task, task_kind="hidden_test_suite")
                     generation = self.ctx.llm.generate("hidden_test_suite", bundle, context)
             except Exception as exc:  # noqa: BLE001 - 生成失败必须让节点明确失败
                 result.status = "fail"

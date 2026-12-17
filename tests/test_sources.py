@@ -104,6 +104,24 @@ class SourceClassifyTests(unittest.TestCase):
         self.assertEqual(sources.classify_source("https://x.larksuite.com/wiki/Wik123"), "feishu")
         self.assertEqual(sources.classify_source("https://example.com/a/b"), "url")
 
+    def test_split_feishu_input_extracts_link_and_auxiliary_text(self):
+        # 链接后紧跟中文说明（对话框最常见的粘贴形态）：链接按标点截断，说明另作辅助文本
+        url, aux = sources.split_feishu_input(
+            "https://my.feishu.cn/docx/FIqNdnvb5obHGCxp9d0c6GySntb，基于文档内容，完成这个需求")
+        self.assertEqual(url, "https://my.feishu.cn/docx/FIqNdnvb5obHGCxp9d0c6GySntb")
+        self.assertEqual(aux, "基于文档内容，完成这个需求")
+        # 换行/空格分隔同样可拆
+        url, aux = sources.split_feishu_input(
+            "https://acme.feishu.cn/wiki/Wik123\n按文档实现，偏安全")
+        self.assertEqual(url, "https://acme.feishu.cn/wiki/Wik123")
+        self.assertEqual(aux, "按文档实现，偏安全")
+        # 仅链接：辅助文本为空；非飞书输入原样返回
+        self.assertEqual(sources.split_feishu_input("https://acme.feishu.cn/docx/AbCdEf"),
+                         ("https://acme.feishu.cn/docx/AbCdEf", ""))
+        self.assertEqual(sources.split_feishu_input("普通文字需求"), (None, "普通文字需求"))
+        self.assertEqual(sources.split_feishu_input("https://example.com/a/b"),
+                         (None, "https://example.com/a/b"))
+
     def test_file_backend_routing(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

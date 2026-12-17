@@ -20,6 +20,7 @@ function-calling——UI 验证必须可复现、可审计，不能是模型的�
 from __future__ import annotations
 
 import json
+import queue
 import re
 import subprocess
 import threading
@@ -87,11 +88,8 @@ class UiProber:
         try:
             proc = self._spawn_service(service_cmd)
             base_url = self._await_port(proc, startup_timeout)
-            # 就绪之后仍要持续排空：dev server 每个请求都写日志，接到 PIPE 却没人读时
-            # 写满缓冲（Windows 匿名管道数 KB）就会永久阻塞在 write()——与 docs/46 的
-            # spawn_unread_pipe 是同一类缺陷，只是发生在这里会表现为「UI 检查超时」。
-            threading.Thread(target=self._drain, args=(proc,), daemon=True,
-                             name="uiprobe-drain").start()
+            # _await_port 的内部读线程在返回后继续排空 stdout（dev server 每个请求都写日志，
+            # 接到 PIPE 却没人读时写满缓冲会阻塞在 write()——docs/46 spawn_unread_pipe 同类）
             evidence["base_url"] = base_url
             # 真实 HTTP 状态由框架进程直接取证（不依赖浏览器 MCP、不依赖 agent 自报）
             evidence["http_probe"] = self._http_probe(base_url)
@@ -187,22 +185,40 @@ class UiProber:
         )
 
     def _await_port(self, proc: subprocess.Popen, startup_timeout: int) -> str:
-        """等待服务打印 MAS_UI_PORT 行；提前退出/超时都抛错（由 collect 统一记账）。"""
+        """等待服务打印 MAS_UI_PORT 行；提前退出/超时都抛错（由 collect 统一记账）。
+
+        读 stdout 必须带超时：直接 ``proc.stdout.readline()`` 在子进程正常存活但一直不
+        打印标记时会永久阻塞（docs/57 后的二次运行实测卡死 6 分钟以上，startup_timeout
+        形同虚设）。这里用后台读线程 + 队列，并在返回后继续排空输出。
+        """
         deadline = time.time() + startup_timeout
+        lines: "queue.Queue[str]" = queue.Queue()
+
+        def _reader() -> None:
+            try:
+                for line in iter(proc.stdout.readline, ""):
+                    lines.put(line)
+            except (OSError, ValueError):
+                pass
+
+        threading.Thread(target=_reader, daemon=True, name="uiprobe-port-reader").start()
         buffer: List[str] = []
         while time.time() < deadline:
             if proc.poll() is not None:
+                while not lines.empty():
+                    buffer.append(lines.get_nowait())
                 raise RuntimeError(
                     f"被测服务提前退出（exit={proc.returncode}）：" + "".join(buffer)[-500:])
-            line = proc.stdout.readline()
-            if not line:
-                time.sleep(0.05)
+            try:
+                line = lines.get(timeout=0.1)
+            except queue.Empty:
                 continue
             buffer.append(line)
             match = _PORT_RE.search(line)
             if match:
                 return f"http://127.0.0.1:{match.group(1)}"
-        raise RuntimeError(f"服务启动超时（{startup_timeout}s 内未打印 {PORT_MARKER}<port>）")
+        raise RuntimeError(f"服务启动超时（{startup_timeout}s 内未打印 {PORT_MARKER}<port>）"
+                           + ("：" + "".join(buffer)[-300:] if buffer else ""))
 
     @staticmethod
     def _drain(proc: subprocess.Popen) -> None:

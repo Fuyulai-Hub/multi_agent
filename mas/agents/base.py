@@ -150,6 +150,29 @@ REACT_JSON_RECOVERY_DIRECTIVE = (
     "3 条 acceptance_criteria、6 条 rules；功能点数量与条款覆盖不得减少。"
 )
 
+# 修复轮（edit 工具节点）的 JSON 恢复指令：上面那条是 intake 专用的（讲的是
+# requirement_spec 的字段），optimize 节点命中它会被要求去压缩根本不存在的
+# source_spans/samples，模型照做就等于交了一份空规格。
+REACT_JSON_RECOVERY_DIRECTIVE_EDIT = (
+    "【上一条输出不是合法 JSON，已被输出上限截断】请重新输出**仅一个 JSON 对象**，"
+    "不要写任何思考过程或解释文字。改动已经通过 edit_file 落盘，**不要**在这里重复"
+    "输出文件内容：`files` 留空数组，只给 `package` / `fix_targets` / `fix_strategies` / "
+    "`notes` 等结论字段，篇幅控制在几百字以内。"
+)
+
+# 修复轮收尾指令：与 REACT_CLOSING_DIRECTIVE 的差别是「不得再吐完整文件」——
+# 步数用尽时文件可能已被 edit_file 改完，此时要的是结论而非全量重写。
+REACT_CLOSING_DIRECTIVE_EDIT = (
+    "【ReAct 步数已用尽】请立即停止调用工具，按交付契约输出**完整**的最终 JSON 结论。"
+    "已经用 edit_file 落盘的改动不要在这里重复：`files` 留空数组即可（框架会从沙箱"
+    "真实状态收集文件清单）；只输出 package / fix_targets / fix_strategies / notes "
+    "等结论字段。不要再请求任何工具，也不要用占位符或注释代替结论。"
+)
+
+
+def _schema_name(schema: Dict[str, Any]) -> str:
+    return str((schema.get("function") or {}).get("name") or "")
+
 
 @dataclass
 class Perception:
@@ -188,6 +211,10 @@ class BaseAgent:
             result.metrics["skills_injected"] = len(bundle.skills)
             result.consumed_experience = [item["id"] for item in bundle.experiences]
             context = self.build_context(task, perception)
+            # 实时输出（mas/live.py）：把节点上下文交给 LLMClient，面板的实时块才有
+            # 「谁@哪个节点」的标签。只登记元信息、不发起任何 I/O；LLMClient 未接入实时
+            # 通道时是 no-op，生成路径逐字节不变。
+            self._begin_live(task)
             # 生成短路（2026-10-31 task11 实测）：冻结套件已存在时测试节点的 LLM 生成
             # 结果会被 apply() 整体丢弃（test_generation_ignored），单次白烧 12.4 分钟。
             # 返回非 None 表示「本节点无需模型生成」，直接进入 apply；默认 None 行为不变。
@@ -234,12 +261,54 @@ class BaseAgent:
             )
         return result
 
+    # ---------------------------------------------------------------- 实时输出
+    def _begin_live(self, task: NodeTask, task_kind: Optional[str] = None) -> None:
+        """把本节点的展示元信息登记给 LLMClient 的实时通道（见 mas/live.py）。
+
+        ``task_kind`` 覆盖旁路生成（如 intake 的隐藏用例生成），使实时块标题与
+        ``llm_traces.jsonl`` 的 ``task_kind`` 口径一致。LLMClient 未接入实时通道、
+        或测试替身没有 ``begin_live_call`` 时静默跳过——不留痕不影响主流程。
+        """
+        client = getattr(self.ctx, "llm", None)
+        begin = getattr(client, "begin_live_call", None)
+        if not callable(begin):
+            return
+        try:
+            begin(
+                agent=self.role_id,
+                node=task.node_id,
+                title=getattr(task, "title", "") or task.node_id,
+                iteration=task.iteration,
+                task_kind=task_kind or self.task_kind_for(task),
+            )
+        except Exception:  # noqa: BLE001 - 实时通道不得影响生成
+            pass
+
     # ---------------------------------------------------------------- function calling
+    #: 只在修复/优化节点下发的工具名（mas/edit_tools.py）。其余节点下发了也没用——
+    #: 它们的交付契约是全量 files，edit_file 改了文件也会被契约写盘覆盖。
+    EDIT_TOOL_NAMES = frozenset({"read_file", "list_files", "edit_file"})
+
+    def _edit_tools_enabled(self, task: NodeTask) -> bool:
+        """当前节点是否走增量编辑通道（runtime.edit_tools.enabled + 节点在 nodes 白名单内）。"""
+        runtime = getattr(self.ctx.config, "runtime", None) or {}
+        cfg = dict(runtime.get("edit_tools") or {})
+        if not bool(cfg.get("enabled", False)):
+            return False
+        if getattr(self.ctx, "tools", None) is None:
+            return False
+        nodes = [str(node) for node in (cfg.get("nodes") or [])]
+        return not nodes or task.node_id in nodes
+
     def _tool_schemas(self, task: NodeTask) -> Optional[List[Dict[str, Any]]]:
         """当前可用的 tools schema（无 ToolRunner / 无工具 / 节点不在 tools_nodes 白名单时返回 None）。
 
         节点隔离（docs/16 的 05 文档 §4.2）：``llm.tools_nodes`` 为空或未配置=全部节点（改造前行为）；
         配置为非空列表时只对列表内节点下发 tools，使下游节点保持 ``response_format`` 的 JSON 强制约束。
+
+        增量编辑工具（read_file/list_files/edit_file）走**独立**闸门 ``runtime.edit_tools``，
+        不受 ``llm.tools_nodes`` 影响：optimize 节点默认不在 tools_nodes 里（它要保持
+        json_mode 强制 JSON），但修复轮恰恰最需要 edit_file。未开启时行为逐字节不变。
         """
         runner = getattr(self.ctx, "tools", None)
         if runner is None:
@@ -247,14 +316,22 @@ class BaseAgent:
         schemas = getattr(runner, "schemas", None)
         if not schemas:
             return None
+        edit_ok = self._edit_tools_enabled(task)
+        allowed_by_llm = True
         llm_cfg = getattr(getattr(self.ctx, "config", None), "llm", None)
         if isinstance(llm_cfg, dict):
             nodes = llm_cfg.get("tools_nodes")
             if nodes is not None:
                 allowed = [str(node) for node in nodes]
                 if allowed and task.node_id not in allowed:
-                    return None
-        return list(schemas)
+                    allowed_by_llm = False
+        if allowed_by_llm:
+            return list(schemas)
+        # 节点被 tools_nodes 挡住：只保留 edit 工具（节点在 edit_tools.nodes 内时）。
+        if edit_ok:
+            kept = [item for item in schemas if _schema_name(item) in self.EDIT_TOOL_NAMES]
+            return kept or None
+        return None
 
     def _generate_with_tools(
         self, task: NodeTask, bundle: PromptBundle, context: Dict[str, Any], result: AgentResult,
@@ -277,6 +354,10 @@ class BaseAgent:
                 raise
         runner = self.ctx.tools
         max_rounds = int(getattr(self.ctx.llm, "tool_max_rounds", 2) or 2)
+        # 与 ReAct 分支同一口径：edit 会话按节点清空（见 _generate_with_react）。
+        session = getattr(runner, "edit_session", None)
+        if self._edit_tools_enabled(task) and session is not None:
+            session.reset()
         extra_messages: List[Dict[str, Any]] = []
         generation = None
         for round_index in range(1, max_rounds + 1):
@@ -360,12 +441,22 @@ class BaseAgent:
         if tools is None:
             return self.ctx.llm.generate(self.task_kind_for(task), bundle, context)
         runner = self.ctx.tools
-        max_steps = max(1, int(cfg.get("max_steps", 4) or 4))
+        # 节点级步数覆盖（runtime.react.max_steps_by_node）：edit 工具节点改多个文件
+        # 需要 read + edit 多轮，通用 4 步不够；未列出的节点沿用 max_steps。
+        by_node = dict(cfg.get("max_steps_by_node") or {})
+        raw_steps = by_node.get(task.node_id, cfg.get("max_steps", 4))
+        max_steps = max(1, int(raw_steps or 4))
         thought_max = int(cfg.get("thought_max_chars", 2000) or 0)
         observation_max = int(cfg.get("observation_max_chars", 1500) or 0)
         require_thought = bool(cfg.get("require_thought", False))
         runtime = getattr(self.ctx.config, "runtime", None) or {}
         tool_max_chars = int(runtime.get("tool_result_max_chars", 0) or 0)
+        # edit 会话按节点清空：touched 只记录**本节点**的落盘事实，否则上一个节点的
+        # 编辑会混进本节点的 code_manifest.files。
+        edit_mode = self._edit_tools_enabled(task)
+        session = getattr(runner, "edit_session", None)
+        if edit_mode and session is not None:
+            session.reset()
 
         extra_messages: List[Dict[str, Any]] = []
         generation = None
@@ -398,7 +489,10 @@ class BaseAgent:
                     generation = self.ctx.llm.generate(
                         self.task_kind_for(task), bundle, context,
                         extra_messages=extra_messages + [
-                            {"role": "user", "content": REACT_JSON_RECOVERY_DIRECTIVE},
+                            {"role": "user", "content": (
+                                REACT_JSON_RECOVERY_DIRECTIVE_EDIT if edit_mode
+                                else REACT_JSON_RECOVERY_DIRECTIVE
+                            )},
                         ],
                     )
                 self.ctx.events.emit(
@@ -455,7 +549,9 @@ class BaseAgent:
             generation = self.ctx.llm.generate(
                 self.task_kind_for(task), bundle, context,
                 extra_messages=extra_messages + [
-                    {"role": "user", "content": REACT_CLOSING_DIRECTIVE},
+                    {"role": "user", "content": (
+                        REACT_CLOSING_DIRECTIVE_EDIT if edit_mode else REACT_CLOSING_DIRECTIVE
+                    )},
                 ],
             )
         return generation
@@ -505,7 +601,7 @@ class BaseAgent:
         return message
 
     # ---------------------------------------------------------------- LLM 调用留痕
-    TRACE_LIMIT = 12000  # 单条思考/输出最长落盘字符数
+    TRACE_LIMIT = 400_000  # 单条思考/输出最长落盘字符数（docs/57：12000 会把 12 万字符长输出截残）
 
     def _trace_llm(
         self,

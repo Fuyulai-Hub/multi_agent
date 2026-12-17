@@ -274,7 +274,7 @@ class ReviewerAgent(BaseAgent):
 
     def _web_asset_findings(self, manifest: Dict[str, Any], policies: Dict[str, Any]) -> List[Dict[str, Any]]:
         """前端产物静态证据（docs/15 补丁 5）：Python AST 分析器只认 .py，这里单独分析。"""
-        files = [str(item) for item in (manifest.get("files") or [])]
+        files = [str(item) for item in (manifest.get("all_files") or manifest.get("files") or [])]
         if not files:
             return []
         try:
@@ -374,7 +374,7 @@ class ReviewerAgent(BaseAgent):
         if task.node_id != "review":
             return bundle
         manifest = perception.found.get("code_manifest") or {}
-        files = [str(item) for item in (manifest.get("files") or [])]
+        files = [str(item) for item in (manifest.get("all_files") or manifest.get("files") or [])]
         if not files:
             return bundle
         # 第二处 analyze（docs/15 补丁 1 强调两处都要改）：只改 build_context 的话，
@@ -670,9 +670,10 @@ class ReviewerAgent(BaseAgent):
         """
         manifest = perception.found.get("code_manifest") or {}
         mapping = manifest.get("fp_mapping") or {}
-        manifest_files = {_normalize_rel(item) for item in (manifest.get("files") or [])}
+        manifest_files = {_normalize_rel(item) for item in
+                          (manifest.get("all_files") or manifest.get("files") or [])}
         fps = [fp for fp in (perception.spec.get("function_points") or []) if isinstance(fp, dict)]
-        first_file = _normalize_rel((manifest.get("files") or ["-"])[0])
+        first_file = _normalize_rel(((manifest.get("all_files") or manifest.get("files") or ["-"])[0]))
 
         test_report = perception.found.get("test_report") or {}
         summary = test_report.get("summary") or {}

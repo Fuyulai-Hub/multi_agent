@@ -14,6 +14,7 @@
 API：
     GET /api/runs                    运行列表（含摘要指标）
     GET /api/run?id=<run_id>         运行详情（摘要 + 事件流 + 验收报告 + 时间线 + 产物目录 artifact_dir）
+    GET /api/run/live?id=<run_id>&offset=<字节偏移>   模型实时输出（增量读；不传 offset 从头读）
     GET /api/run/artifacts?id=<id>    本次运行产物目录的真实绝对路径（校验存在性，不存在时 exists=false）
     POST /api/run/open                在面板所在机器的文件管理器中打开产物目录（打开失败返回路径供复制）
     GET /api/experience              分级经验库
@@ -155,14 +156,45 @@ def _running_summary(run_dir: Path, run_id: str) -> dict:
     title = ""
     steps = 0
     ts = None
+    started_ts = None
+    rollbacks = 0
+    review_rejections = 0
     for event in read_jsonl(run_dir / "events.jsonl"):
         payload = event.get("payload") or {}
-        if not title and event.get("type") == "run_started":
+        etype = event.get("type")
+        if not title and etype == "run_started":
             title = payload.get("requirement") or ""
         if not ts:
             ts = event.get("ts")
-        if event.get("type") == "node_start":
+        if etype == "run_started":
+            started_ts = event.get("ts")
+        if etype == "node_start":
             steps += 1
+        elif etype == "rollback":
+            rollbacks += 1
+        elif etype == "review_rejected":
+            review_rejections += 1
+    # 缺陷数与已闭环数取最近一次发布的 bug_reports（测试节点每轮都会发布）
+    bugs_total = 0
+    bugs_fixed = 0
+    bug_path = run_dir / "artifacts" / "bug_reports" / "latest.json"
+    try:
+        bugs = json.loads(bug_path.read_text(encoding="utf-8"))
+        items = bugs.get("items") if isinstance(bugs, dict) else None
+        if isinstance(items, list):
+            bugs_total = len(items)
+            bugs_fixed = sum(1 for item in items
+                             if isinstance(item, dict)
+                             and str(item.get("status") or "") in ("fixed", "closed"))
+    except (OSError, json.JSONDecodeError):
+        pass
+    duration_s = None
+    if started_ts:
+        try:
+            duration_s = round((datetime.now().astimezone()
+                                - datetime.fromisoformat(str(started_ts))).total_seconds(), 1)
+        except (TypeError, ValueError):
+            duration_s = None
     ended = run_finished(run_dir, run_id)   # True = 已中断结束（无验收结论，按未通过计）
     queued = read_queued(run_dir)
     is_queued = bool(queued) and steps == 0 and not ended
@@ -173,11 +205,12 @@ def _running_summary(run_dir: Path, run_id: str) -> dict:
         "requirement_title": title,
         "verdict": "fail" if ended else None,
         "steps": steps,
-        "rollbacks": 0,
-        "review_rejections": 0,
-        "bugs_total": 0,
-        "bugs_fixed": 0,
-        "duration_s": None,
+        # docs/57：原来硬编码 0——运行中面板一直显示「0 回退 · 0 缺陷」，结束才刷新
+        "rollbacks": rollbacks,
+        "review_rejections": review_rejections,
+        "bugs_total": bugs_total,
+        "bugs_fixed": bugs_fixed,
+        "duration_s": duration_s,
         "injected_experiences": None,
         "profile": queued.get("profile"),
         "ts": ts,
@@ -240,6 +273,185 @@ def load_runs(workspace: Path) -> list[dict]:
             runs.append(_running_summary(run_dir, run_id))
     runs.sort(key=_run_sort_key, reverse=True)
     return runs
+
+
+# ---------------- 模型实时输出（增量读取，tail -f 语义） ----------------
+# 实时通道文件由 mas/live.py 的 LiveStreamWriter 写入（一次模型调用 = 一条 start +
+# 若干 delta + 一条 end）。面板按**字节偏移**增量读：offset 之后新增的行才回传，
+# 已读过的内容永不重复；页面刷新、多标签页、换设备打开都能从 0 重新拉全量。
+def live_run_done(run_dir: Path, run_id: str) -> bool:
+    """实时通道专用：运行是否**确定**已结束（只认落盘的终态文件）。
+
+    刻意不复用 ``run_finished()``——那个函数把「事件日志 600s 无新增」也算结束，而一次
+    长模型调用（流式上限 1800s）期间本来就可能连续十几分钟不发事件。用它会把正在生成的
+    调用误判成结束，面板在最需要实时输出的时刻反而停止轮询。实时流只在两种确定态下算完：
+    ``run_summary.json`` 已落盘（Leader 收尾时已先关闭实时通道），或异常终止日志已落盘。
+    """
+    return (run_dir / "run_summary.json").exists() or \
+        (run_dir.parent / f"{run_id}.error.log").exists()
+
+
+LIVE_FILE_NAME = "llm_live.jsonl"
+# 单次响应的字符上限：一次 6 万 token 的生成可产生数十万字符，全量拉会撑爆
+# 面板内存与 JSON 体积。超限时截断并置 truncated=True，前端从返回的 next_offset
+# 继续拉（不丢行、只是这次少给）。
+LIVE_MAX_CHARS = 400_000
+
+
+def read_live_lines(path: Path, offset: int) -> tuple[list[tuple[dict, int]], int, bool]:
+    """从 ``offset`` 字节处起读实时流的**完整行**。
+
+    返回 ``(行, 下一个偏移, 是否有残行)``；每行附带它在文件里的**字节长度**（含换行），
+    供调用方在截断时把偏移精确回退到某一行行首——不能靠重新序列化猜，格式稍有差异
+    （如键序、空格）就会算错，导致偏移错位、后续读到的行被当成坏行。
+
+    残行（写进程写到一半）不消费：偏移停在残行行首，下一次请求等它写完再读，
+    避免把半条 JSON 交给前端解析失败。
+    """
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return [], 0, False
+    if offset >= size:
+        return [], size, False
+    try:
+        with path.open("rb") as handle:
+            handle.seek(offset)
+            blob = handle.read()
+    except OSError:
+        return [], offset, False
+    cut = blob.rfind(b"\n")
+    if cut == -1:
+        return [], offset, True          # 整段都是残行：等下一次
+    complete = blob[: cut + 1]
+    rows: list[tuple[dict, int]] = []
+    for raw in complete.splitlines(keepends=True):
+        body = raw.strip()
+        if not body:
+            continue
+        try:
+            record = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            continue                     # 坏行跳过，不让它卡住偏移
+        if isinstance(record, dict):
+            rows.append((record, len(raw)))
+    return rows, offset + len(complete), False
+
+
+def load_live_output(workspace: Path, run_id: str, offset: int = 0) -> dict:
+    """读取一次运行的模型实时输出（默认从头读；``offset`` 传上次返回的 ``offset``）。
+
+    **增量语义**（前端按此累加，不要整体覆盖）：本次响应只含 ``offset`` 之后新写出的行，
+    按 ``call_id`` 归并成「片段」列表——同一调用跨多次响应时，``reasoning`` / ``output``
+    是**本次新增的增量**，前端要拼到已有内容后面；``status`` 以最新一次为准。
+
+    ``calls`` 每项：``{call_id, agent, node, title, task_kind, iteration, model, status,
+    reasoning, output, tools[], errors[], retrying, chars, dropped}``。``status`` 取值：
+
+    - ``streaming``  正在生成（有 start 无 end）
+    - ``ok`` / ``error`` / ``canceled``  已收尾
+    - ``interrupted`` 进程被杀等导致的悬空调用（面板不空等）
+
+    ``truncated=True`` 表示本次读到的增量超过字符预算被截断——**偏移不越过截断处**，
+    前端原样再带同一个 offset 重试即可，不会丢行，也不会永久跳过 ``end`` 行。
+    """
+    run_dir = workspace / "runs" / run_id
+    if not run_dir.is_dir():
+        raise ValueError(f"run 不存在: {run_id}")
+    path = run_dir / LIVE_FILE_NAME
+    try:
+        offset = max(0, int(offset))
+    except (TypeError, ValueError):
+        offset = 0
+    rows, next_offset, partial = read_live_lines(path, offset)
+
+    # 逐行累计已消费字节，截断时用它精确回退偏移（长度取自读取时的原始字节数）
+    consumed = 0
+    budget = LIVE_MAX_CHARS
+    truncated = False
+    calls: dict[int, dict] = {}
+    order: list[int] = []
+
+    def blank(call_id: int) -> dict:
+        return {
+            "call_id": call_id, "agent": "", "node": "", "title": "",
+            "task_kind": "", "iteration": None, "model": "",
+            "status": "streaming", "reasoning": "", "output": "",
+            "tools": [], "errors": [], "retrying": False,
+            "chars": 0, "dropped": 0,
+        }
+
+    for row, raw_len in rows:
+        call_id = row.get("call_id")
+        if not isinstance(call_id, int):
+            consumed += raw_len
+            continue
+        kind = row.get("type")
+        text = ""
+        if kind == "delta":
+            text = str(row.get("text") or "")
+            if len(text) > budget:
+                # 预算耗尽：停在这一行之前，偏移不越过它（前端重试会重新读到它）
+                truncated = True
+                break
+            budget -= len(text)
+        consumed += raw_len
+        if kind == "start":
+            call = calls.get(call_id)
+            if call is None:
+                order.append(call_id)
+                call = calls[call_id] = blank(call_id)
+            # start 行可能重复读到（截断后重试）：元信息覆盖，内容不动
+            for key in ("agent", "node", "title", "task_kind", "iteration", "model"):
+                if row.get(key) is not None:
+                    call[key] = row[key]
+            call["status"] = "streaming"
+            continue
+        call = calls.get(call_id)
+        if call is None:
+            order.append(call_id)
+            call = calls[call_id] = blank(call_id)
+        if kind == "delta":
+            delta_kind = row.get("kind")
+            if delta_kind == "reasoning":
+                call["reasoning"] += text
+            elif delta_kind == "output":
+                call["output"] += text
+            elif delta_kind == "tool":
+                if text and text not in call["tools"]:
+                    call["tools"].append(text)
+            elif delta_kind == "error":
+                if text and text not in call["errors"]:
+                    call["errors"].append(text)
+            elif delta_kind == "status":
+                call["retrying"] = text == "retry"
+                if text in ("streaming", "retry"):
+                    call["status"] = "streaming"
+        elif kind == "end":
+            call["status"] = str(row.get("status") or "ok")
+            call["retrying"] = False
+            call["chars"] = int(row.get("chars") or 0)
+            call["dropped"] = int(row.get("dropped") or 0)
+            error = str(row.get("error") or "")
+            if error and error not in call["errors"]:
+                call["errors"].append(error)
+
+    if truncated:
+        # 偏移精确回退到截断行行首：下一个请求会重新读到它，不会永久跳过任何行
+        next_offset = offset + consumed
+    ordered = [calls[call_id] for call_id in order]
+    unfinished = any(call["status"] == "streaming" for call in ordered)
+    return {
+        "run_id": run_id,
+        "offset": next_offset,
+        "truncated": truncated,
+        "partial": partial,
+        "calls": ordered,
+        "unfinished": unfinished,
+        # 实时流只增量给新行，「是否全部收尾」用整份文件的调用状态判断不现实
+        # （前端可能就是从中间开始读的），因此额外给出运行是否已结束这一事实：
+        "run_finished": live_run_done(run_dir, run_id),
+    }
 
 
 def load_run_detail(workspace: Path, run_id: str) -> dict | None:
@@ -1257,6 +1469,18 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"error": f"run 不存在: {run_id}"}, 404)
             else:
                 self._send_json(detail)
+        # 模型实时输出：按字节偏移增量读（offset 传上次返回的 next_offset，缺省从头读）
+        elif route == "/api/run/live":
+            try:
+                run_id = normalize_run_id((query.get("id") or [""])[0])
+                offset = int((query.get("offset") or ["0"])[0] or 0)
+            except ValueError as exc:
+                self._send_json({"error": f"参数非法: {exc}"}, 400)
+                return
+            try:
+                self._send_json(load_live_output(self.workspace, run_id, offset))
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, 404)
         # 产物目录直达（docs/42）：返回真实绝对路径 + 存在性校验结果
         elif route == "/api/run/artifacts":
             try:

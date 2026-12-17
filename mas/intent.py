@@ -37,6 +37,7 @@ __all__ = [
     "LEGACY_MODE_MAP",
     "SHAPE_STRICTNESS",
     "classify_delivery_shape",
+    "frontend_evidence",
     "normalize_delivery_shape",
     "probe_delivery_shape",
     "resolve_delivery_shape",
@@ -147,6 +148,40 @@ def classify_delivery_shape(text: str) -> Dict[str, Any]:
 def shape_family(shape: str) -> str:
     """形态所属档位：``backend`` / ``full_stack``（未知值按 backend 处理，取安全侧）。"""
     return "full_stack" if str(shape or "").startswith("full_stack_") else "backend"
+
+
+#: 足以支撑「需求真的要一个浏览器前端」的**强**信号词。
+#: 与 :data:`_FRONTEND_FEATURE_WORDS` 的区别：那里是 L1 提示用的弱特征（含「点击」「UI」，
+#: 邮件需求里描述「用户点击按钮执行快捷操作」就会命中），这里只认明确指向浏览器产物的词。
+_STRONG_FRONTEND_WORDS: Tuple[str, ...] = (
+    "页面", "前端", "界面", "浏览器", "网页", "网站", "站点", "表单", "渲染",
+    "HTML", "html", "SPA", "单页", "Web", "web",
+)
+
+
+def frontend_evidence(text: str) -> Dict[str, Any]:
+    """需求原文里是否真的有「浏览器前端」证据（确定性，不看环境能力）。
+
+    判定口径（有意保守，宁可放过不可错杀）：
+
+    - 命中 :data:`_FULLSTACK_PATTERNS` 显式句式（「前后端」「包含页面」「web 界面」…）→ 充分；
+    - 否则要求命中 **≥2 个不同**的强信号词（:data:`_STRONG_FRONTEND_WORDS`）；
+    - 只有「点击」「按钮」「UI」这类弱词不算：2026-12-17 智能安全邮箱需求原文里
+      「浏览器/页面/前端/界面/web/HTML」出现次数全部为 0，仅有 2 处「点击」，
+      Product 却以「环境已提供 playwright/browser UI」为由判成 ``full_stack_spa``，
+      把 UI probe、浏览器断言、服务入口三项门禁全加了进来。
+
+    环境能力（``env_probe.browser_ui_ready``、playwright 是否可用）**不是**形态依据：
+    它只决定「如果要采浏览器证据，通道通不通」，不决定「这个需求要不要浏览器」。
+    """
+    body = str(text or "")
+    explicit = [word for word in _FULLSTACK_PATTERNS if word in body]
+    strong = sorted({word for word in _STRONG_FRONTEND_WORDS if word in body})
+    return {
+        "explicit": explicit,
+        "strong": strong,
+        "sufficient": bool(explicit) or len(strong) >= 2,
+    }
 
 
 #: 形态严格度序（文件探测只允许"收紧"，不允许放松——fail-closed 方向）。

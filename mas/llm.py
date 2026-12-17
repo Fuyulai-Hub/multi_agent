@@ -15,9 +15,11 @@ from typing import Any, Callable, Dict, Iterator, List, Optional
 from .config import SystemConfig, resolve_credentials
 from .context import ContextManager
 from .errors import AgentError, RunCanceledError
+from .live import LiveStreamWriter
 from .prompts import PromptBundle
 
-__all__ = ["Generation", "LLMClient", "parse_json_block"]
+__all__ = ["Generation", "LLMClient", "LiveStreamWriter", "parse_json_block",
+           "repair_json_text"]
 
 
 def json_looks_truncated(text: str) -> bool:
@@ -52,6 +54,70 @@ def json_looks_truncated(text: str) -> bool:
     return bool(started and (depth > 0 or in_string))
 
 
+_JSON_SIMPLE_ESCAPES = set('"\\/bfnrt')
+
+
+def repair_json_text(text: str) -> str:
+    """修复模型 JSON 输出里最常见的两类字符串转义错误。
+
+    1. JSON 字符串内出现非法转义（典型：把 Python/JS 的 ``\\'`` 原样写进 JSON，或把
+       正则 ``\\s`` / ``\\d`` 只写反斜杠）——JSON 只允许 ``\\" \\\\ \\/ \\b \\f \\n \\r \\t \\uXXXX``；
+       非法转义的 ``\\`` 补成 ``\\\\``，解码后保留原始反斜杠语义；
+    2. 字符串内出现未转义的原始控制字符（换行/制表）——转成 ``\\n``/``\\t``。
+    字符串外的结构字符不动，不改变合法 JSON 的解析结果。
+    """
+    if not text:
+        return text
+    out: List[str] = []
+    in_string = False
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if not in_string:
+            out.append(char)
+            if char == '"':
+                in_string = True
+            index += 1
+            continue
+        if char == '"':
+            out.append(char)
+            in_string = False
+            index += 1
+            continue
+        if char == "\\":
+            if index + 1 >= length:
+                out.append("\\\\")
+                index += 1
+                continue
+            nxt = text[index + 1]
+            if nxt in _JSON_SIMPLE_ESCAPES:
+                out.append("\\" + nxt)
+                index += 2
+                continue
+            if nxt == "u" and index + 6 <= length and all(
+                    c in "0123456789abcdefABCDEF" for c in text[index + 2:index + 6]):
+                out.append(text[index:index + 6])
+                index += 6
+                continue
+            # 非法转义：补一个反斜杠（输出 ``\\``），下一字符按普通字符继续处理
+            out.append("\\\\")
+            index += 1
+            continue
+        if char == "\n":
+            out.append("\\n")
+        elif char == "\r":
+            out.append("\\r")
+        elif char == "\t":
+            out.append("\\t")
+        elif ord(char) < 0x20:
+            out.append("\\u%04x" % ord(char))
+        else:
+            out.append(char)
+        index += 1
+    return "".join(out)
+
+
 def parse_json_block(text: str) -> Optional[Dict[str, Any]]:
     """从 LLM 输出中容错地提取首个 JSON 对象。"""
     if not text:
@@ -70,6 +136,16 @@ def parse_json_block(text: str) -> Optional[Dict[str, Any]]:
     for candidate in candidates:
         try:
             data = json.loads(candidate)
+            if isinstance(data, dict):
+                return data
+        except (json.JSONDecodeError, TypeError):
+            continue
+    # 第二次机会：修复模型输出里字符串内的非法转义（如 \' 与未双写的 \s）
+    for candidate in candidates:
+        if '"' not in candidate:
+            continue
+        try:
+            data = json.loads(repair_json_text(candidate))
             if isinstance(data, dict):
                 return data
         except (json.JSONDecodeError, TypeError):
@@ -186,6 +262,14 @@ class LLMClient:
         self.should_stop: Optional[Callable[[], bool]] = None
         self.cancel_poll_interval = float(config.llm.get("cancel_poll_interval", 0.5) or 0)
         self._last_cancel_check = 0.0
+        # 实时输出通道（mas/live.py）：由 Leader 在 run() 内注入，默认 None = 关闭，
+        # 此时所有请求路径与改造前逐字节一致。开启后仅在流式读取循环里多写一份增量投影，
+        # 不改变返回给 Agent 的 Generation，也不影响取消/重试/降级任何判定。
+        self.live: Optional[LiveStreamWriter] = None
+        # 当前调用在实时通道里的身份：call_id 与展示用元信息（agent/node/节点标题）。
+        # 由 Agent 层在 generate() 前经 begin_live_call() 登记，生成结束即失效。
+        self._live_call_id: Optional[int] = None
+        self._live_meta: Dict[str, Any] = {}
         # 调用级墙钟预算（call_budget）：None=不限制（既有行为）。只约束"一次 generate
         # 及其内部重试/降级链"的总时长，不改变单次请求的 llm.timeout 语义。
         self._call_deadline: Optional[float] = None
@@ -234,6 +318,54 @@ class LLMClient:
     # finish_reason 中表示"输出被预算截断"的取值
     TRUNCATED_FINISH = "length"
 
+    # ---------------------------------------------------------------- 实时输出
+    def begin_live_call(self, **meta: Any) -> None:
+        """登记「下一次 generate() 的展示元信息」（agent / node / 节点标题等）。
+
+        由 Agent 层在 ``generate()`` 之前调用——它知道节点上下文，LLMClient 自己只有
+        task_kind。不调用也完全正常：``generate()`` 会用 task_kind 兜底登记，只是界面上
+        少了节点名。本方法只记元信息，真正的登记在 generate() 内，保证「一次 generate
+        = 一条实时记录」，不会因为 Agent 忘了配对而出现有 start 没 end 的悬空记录。
+        """
+        self._live_meta = dict(meta)
+
+    def _live_begin(self, task_kind: str) -> Optional[int]:
+        """开一次实时记录（实时通道关闭时返回 None，之后所有 _live_* 都是 no-op）。"""
+        if self.live is None:
+            return None
+        if self._live_call_id is None:
+            # Agent 层登记的元信息优先（它知道旁路生成的 task_kind），缺的用调用参数补齐。
+            # 必须走 setdefault 而不是直接展开：``**meta`` 与显式 kwarg 同名会抛 TypeError，
+            # 那正是"实时通道静默失效"最难查的一类坑。
+            meta: Dict[str, Any] = dict(self._live_meta)
+            meta.setdefault("task_kind", task_kind)
+            meta.setdefault("model", self.model)
+            try:
+                self._live_call_id = self.live.start(**meta)
+            except Exception:  # noqa: BLE001 - 实时通道不得影响生成
+                self._live_call_id = None
+        return self._live_call_id
+
+    def _live_delta(self, kind: str, text: str) -> None:
+        """写一段增量（kind：reasoning / output / tool / status / error），失败静默。"""
+        if self.live is None or self._live_call_id is None or not text:
+            return
+        try:
+            self.live.delta(self._live_call_id, kind, text)
+        except Exception:  # noqa: BLE001 - 实时通道不得影响生成
+            pass
+
+    def _live_end(self, status: str, **meta: Any) -> None:
+        """收尾当前调用（status：ok / error / canceled / interrupted）。"""
+        call_id, self._live_call_id = self._live_call_id, None
+        self._live_meta = {}
+        if self.live is None or call_id is None:
+            return
+        try:
+            self.live.end(call_id, status=status, **meta)
+        except Exception:  # noqa: BLE001 - 实时通道不得影响生成
+            pass
+
     # ---------------------------------------------------------------- 入口
     def generate(
         self,
@@ -248,14 +380,28 @@ class LLMClient:
         # 每次生成前清空上一次的治理结果：一个节点内多轮生成时，只留痕「最近一轮」的治理，
         # 避免上一轮的治理结果被下一个节点误当作自己的事件发出去。
         self.last_fit = None
-        if self.provider == "offline":
-            generation = self._generate_offline(task_kind, bundle, context)
-        elif self.provider == "openai_compatible":
-            generation = self._generate_openai(
-                task_kind, bundle, context=context, tools=tools, extra_messages=extra_messages,
-            )
-        else:
-            raise AgentError(f"未知的 llm.provider: {self.provider}")
+        # 一次 generate = 一条实时记录：登记与收尾都钉在这里（降级链/重试内部的多次请求
+        # 归同一条记录），面板上「一次调用」的时间线与 trace 一一对得上。
+        self._live_begin(task_kind)
+        try:
+            if self.provider == "offline":
+                generation = self._generate_offline(task_kind, bundle, context)
+            elif self.provider == "openai_compatible":
+                generation = self._generate_openai(
+                    task_kind, bundle, context=context, tools=tools, extra_messages=extra_messages,
+                )
+            else:
+                raise AgentError(f"未知的 llm.provider: {self.provider}")
+        except BaseException as exc:
+            # 取消是 BaseException，这里必须显式收尾，否则面板会把一次已中断的调用
+            # 永远显示成「生成中」。
+            self._live_end("canceled" if isinstance(exc, RunCanceledError) else "error",
+                           error=f"{type(exc).__name__}: {exc}"[:300])
+            raise
+        # 非流式 / 离线 Provider 没有增量：直接落 end 行，面板据此显示「已完成」而非空等
+        self._live_end("error" if generation.error else "ok",
+                       finish_reason=generation.finish_reason,
+                       tokens=generation.tokens)
         # 校准：端点返回的 prompt_tokens 是真实值，本地字节/4 只是粗估（Codex 同口径：
         # 有服务端 usage 就优先信服务端）。offline provider 不返回 usage，此处为 no-op。
         self.context.observe(generation)
@@ -341,6 +487,11 @@ class LLMClient:
             generation = fallback
         if not generation.text and not generation.tool_calls and not generation.error:
             generation.error = self._empty_output_error(generation)
+        if expect_json and generation.data is None and not generation.error and generation.text:
+            generation.error = (
+                f"模型未返回可解析的 JSON（finish_reason={generation.finish_reason or 'unknown'}，"
+                f"正文 {len(generation.text)} 字符）"
+            )
         return generation
 
     def _canceled(self, *, force: bool = False) -> bool:
@@ -413,10 +564,9 @@ class LLMClient:
         if not generation.text:
             return downgraded
         if expect_json and generation.data is None and (
-                downgraded or json_looks_truncated(generation.text)):
-            # 长 JSON 被输出上限截断时网关仍报 finish_reason=stop（labslot-spa-01/02
-            # 实测：42k/48k token 处中断），只能靠括号闭合判断。首次只对「写了一半的
-            # JSON」重发；降级档沿用既有口径（不可解析就继续升档）。
+                downgraded or json_looks_truncated(generation.text)
+                or "{" in (generation.text or "")):
+            # 「像 JSON 但解析失败」（括号未闭合 / 非法转义等）重发；纯文本空答不重发
             return True
         return False
 
@@ -539,6 +689,10 @@ class LLMClient:
         tool_calls_by_index: Dict[int, Dict[str, Any]] = {}
         finish_reason = ""
         usage: Dict[str, Any] = {}
+        # 实时输出（mas/live.py）：整个重试循环共用 generate() 登记的那条记录，重试时
+        # 不新开 call_id——面板上看到的仍是一次调用，残留的半截内容由 status=retry 标注。
+        live_call_id = self._live_call_id
+        live_started = False
         for attempt in range(1, attempts + 1):
             if self._canceled(force=True):
                 raise RunCanceledError("用户手动终止：取消重试中的 LLM 请求")
@@ -558,6 +712,9 @@ class LLMClient:
                     if "text/event-stream" not in content_type:
                         # 服务端未按 SSE 返回（如测试桩/不透流式的网关）：按普通 JSON 解析
                         return self._parse_response(json.loads(response.read().decode("utf-8")))
+                    if live_call_id is not None:
+                        self._live_delta("status", "streaming")
+                        live_started = True
                     for raw_line in response:
                         if time.monotonic() > deadline:
                             raise TimeoutError(
@@ -588,9 +745,11 @@ class LLMClient:
                             delta = choice.get("delta") or {}
                             if delta.get("content"):
                                 text_parts.append(str(delta["content"]))
+                                self._live_delta("output", str(delta["content"]))
                             reasoning = delta.get("reasoning_content") or delta.get("reasoning")
                             if reasoning:
                                 reasoning_parts.append(str(reasoning))
+                                self._live_delta("reasoning", str(reasoning))
                             for call in delta.get("tool_calls") or []:
                                 index = int(call.get("index") or 0)
                                 slot = tool_calls_by_index.setdefault(
@@ -601,7 +760,11 @@ class LLMClient:
                                     slot["id"] = str(call["id"])
                                 function = call.get("function") or {}
                                 if function.get("name"):
-                                    slot["function"]["name"] = str(function["name"])
+                                    name = str(function["name"])
+                                    if name != slot["function"]["name"]:
+                                        # 只在工具名首次出现时写一行（arguments 增量不进实时通道）
+                                        self._live_delta("tool", name)
+                                    slot["function"]["name"] = name
                                 if function.get("arguments"):
                                     slot["function"]["arguments"] += str(function["arguments"])
                 break
@@ -619,6 +782,10 @@ class LLMClient:
                 retryable = True
             if not retryable or attempt == attempts:
                 raise _RetryableLLMError(last_error) if retryable else AgentError(last_error)
+            # 即将重试：标注这一轮失败，面板据此把已展示的半截内容标成「重试中」
+            if live_started:
+                self._live_delta("status", "retry")
+                self._live_delta("error", last_error[:300])
             self._sleep_cancelable(self.retry_backoff_s * attempt)
         message: Dict[str, Any] = {}
         text = "".join(text_parts)

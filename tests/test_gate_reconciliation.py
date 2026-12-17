@@ -233,9 +233,11 @@ class DeclaredOutputTests(unittest.TestCase):
         self.assertEqual(status, "fail")
         self.assertIn("缺少声明产物", result.error)
         missing = [event for event in self.events.events if event.type == "artifact_missing"]
-        self.assertEqual(len(missing), 1)
-        self.assertEqual(set(missing[0].payload["missing"]),
-                         {"code_manifest", "implementation_summary"})
+        # implement 配置了原地重试（docs/57 retry.max_attempts=2），每次尝试都会留一条审计事件
+        self.assertGreaterEqual(len(missing), 1)
+        for event in missing:
+            self.assertEqual(set(event.payload["missing"]),
+                             {"code_manifest", "implementation_summary"})
 
     def test_pass_with_declared_artifacts_succeeds(self):
         board = self.board
