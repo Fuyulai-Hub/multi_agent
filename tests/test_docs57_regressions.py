@@ -35,6 +35,17 @@ class JsonRepairTests(unittest.TestCase):
         text = '{"code": "line1\nline2"}'
         self.assertEqual(json.loads(repair_json_text(text))["code"], "line1\nline2")
 
+    def test_fullwidth_structural_punctuation_is_normalized(self):
+        # docs/61 r6h：模型把 JSON 分隔符写成中文全角逗号（"..." ，"..."），结构解析失败
+        text = '{"items": ["one"，"two"], "map": {"a"："b"}}'
+        with self.assertRaises(json.JSONDecodeError):
+            json.loads(text)
+        self.assertEqual(parse_json_block(text),
+                         {"items": ["one", "two"], "map": {"a": "b"}})
+        # 字符串内部的全角标点不受影响
+        inside = '{"t": "a，b：c"}'
+        self.assertEqual(parse_json_block(inside), {"t": "a，b：c"})
+
 
 class SymptomClipTests(unittest.TestCase):
     def test_short_unchanged(self):

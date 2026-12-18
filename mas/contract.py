@@ -233,6 +233,34 @@ def _needs_returns_field(signature: str) -> bool:
     return any(hint in inner for hint in _OBJECT_RETURN_HINTS)
 
 
+def _return_object_names(signature: str) -> List[str]:
+    """从签名返回类型里提取候选对象类型名（去掉 Optional/list 外壳与联合类型）。"""
+    ret = _return_type_of(signature)
+    if not ret:
+        return []
+    inner = re.sub(r"^[A-Za-z_][A-Za-z0-9_]*\[(.*)\]$", r"\1", ret).strip()
+    names: List[str] = []
+    for part in re.split(r"[|,]", inner):
+        token = part.strip()
+        if token and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", token):
+            names.append(token)
+    return names
+
+
+def _fp_mentions_public_symbol(fp: Dict[str, Any], symbols: List[str]) -> bool:
+    """功能点的契约描述里是否至少提到一个 public_api 符号名（整词匹配）。"""
+    blob = json.dumps(
+        {key: fp.get(key) for key in
+         ("title", "description", "parameters", "inputs", "outputs", "rules",
+          "samples", "acceptance", "acceptance_criteria")},
+        ensure_ascii=False,
+    )
+    for symbol in symbols:
+        if re.search(r"(?<![A-Za-z0-9_])" + re.escape(symbol) + r"(?![A-Za-z0-9_])", blob):
+            return True
+    return False
+
+
 def validate_public_api(spec: Dict[str, Any]) -> List[str]:
     """校验 ``requirement_spec.public_api`` 的结构完备性。
 
@@ -253,6 +281,16 @@ def validate_public_api(spec: Dict[str, Any]) -> List[str]:
     if not isinstance(raw, list) or not raw:
         return ["public_api_not_list"]
     seen: set = set()
+    # 同表已声明字段清单的数据类（XxxResult/XxxReport 等）：返回该类型的函数条目
+    # 允许省略重复的 returns——字段名已由数据类条目冻结。docs/61 r6h 实测 Product
+    # 对 2/28 个返回数据类的函数漏写 returns，导致整轮 intake 1 步失败。
+    declared_returns: Dict[str, Any] = {}
+    for item in raw:
+        if not isinstance(item, dict) or str(item.get("kind") or "").strip() != "class":
+            continue
+        fields = item.get("returns")
+        if isinstance(fields, list) and fields:
+            declared_returns[str(item.get("symbol") or "").strip()] = fields
     for index, item in enumerate(raw):
         label = f"public_api[{index}]"
         if not isinstance(item, dict):
@@ -301,10 +339,25 @@ def validate_public_api(spec: Dict[str, Any]) -> List[str]:
                         errors.append(f"public_api_method_signature_missing:{key}.{name}")
                     if not str(method.get("returns") or method.get("purpose") or "").strip():
                         errors.append(f"public_api_method_semantics_missing:{key}.{name}")
-        if _needs_returns_field(signature) or (
+        needs_returns = _needs_returns_field(signature)
+        if (needs_returns and kind == "class"
+                and symbol in _return_object_names(signature)):
+            # 类的构造签名 `SessionManager(...) -> SessionManager`：返回类型就是类本身，
+            # 字段语义由 methods 约束，不要求再列 returns 字段清单（r6o 实测 SessionManager
+            # 因类型名含 "Session" 被误判 returns_missing，整轮 intake 白重试一次）。
+            needs_returns = False
+        if needs_returns or (
             kind == "class" and isinstance(item.get("returns"), list) and item.get("returns")
         ):
             returns = item.get("returns")
+            borrowed = None
+            if (kind == "function" and not (isinstance(returns, list) and returns)):
+                for name in _return_object_names(signature):
+                    if name in declared_returns:
+                        borrowed = declared_returns[name]
+                        break
+            if borrowed is not None:
+                returns = borrowed
             if not isinstance(returns, list) or not returns:
                 errors.append(f"public_api_returns_missing:{key}")
             else:
@@ -320,6 +373,21 @@ def validate_public_api(spec: Dict[str, Any]) -> List[str]:
                         errors.append(f"public_api_return_field_type_missing:{key}.{name}")
         if kind == "function" and "errors" in item and not isinstance(item.get("errors"), list):
             errors.append(f"public_api_errors_not_list:{key}")
+    symbols = sorted({
+        str(item.get("symbol") or "").strip()
+        for item in raw
+        if isinstance(item, dict) and str(item.get("symbol") or "").strip()
+    })
+    if symbols:
+        for fp in (spec or {}).get("function_points") or []:
+            if not isinstance(fp, dict):
+                continue
+            fp_id = str(fp.get("id") or "").strip()
+            if fp_id and not _fp_mentions_public_symbol(fp, symbols):
+                # 每个功能点都必须至少能对应一个公开符号，否则研发的 fp_mapping 无符号
+                # 可指（r6m 实测：文档/验收类 FP-16 漏进 public_api，开发者被迫映射到
+                # tests/ 冻结测试路径 → 连续 3 轮 review 阻塞直到回退耗尽）。
+                errors.append(f"function_point_missing_public_api_symbol:{fp_id}")
     return list(dict.fromkeys(errors))
 
 

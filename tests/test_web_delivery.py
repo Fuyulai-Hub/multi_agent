@@ -248,6 +248,24 @@ class NetworkExemptionTests(_CtxMixin, unittest.TestCase):
                     if f["severity"] in context["policies"]["blocking_severities"]]
         self.assertEqual(len(blocking), len(network))
 
+    def test_backend_only_with_network_requirement_downgrades_to_info(self):
+        """docs/61 r6r：需求明确要求服务器/客户端/协议时，backend_only 的 socket 依赖属需求本身。"""
+        self._publish_spec(
+            delivery_shape="backend_only", title="邮件服务器与客户端协议",
+            function_points=[{"id": "FP-01", "description": "基于 socket/TCP 协议的服务器与客户端通信"}])
+        self._publish_manifest()
+        agent = ReviewerAgent(self.ctx)
+        task = NodeTask(node_id="review", title="代码审查", role="reviewer", kind="task", iteration=1)
+        context = agent.build_context(task, agent.perceive(task))
+        network = [f for f in context["static_analysis"]["findings"]
+                   if f["rule"] == "network_import"]
+        self.assertTrue(network, "网络依赖仍要被检出（可见性不丢）")
+        self.assertTrue(all(f["severity"] == "info" for f in network))
+        blocking = [f for f in network
+                    if f["severity"] in context["policies"]["blocking_severities"]]
+        self.assertEqual(blocking, [])
+        self.assertEqual(len(self._events_of("network_finding_relaxed")), 1)
+
     def test_missing_shape_keeps_major_zero_regression(self):
         """历史需求没有 delivery_shape 字段 → 行为与改造前完全一致（验收标准 #1）。"""
         context = self._findings(None)

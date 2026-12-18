@@ -227,7 +227,10 @@ def _collect_test_methods(
 
 
 #: 近似方法名对齐的相似度下限（见 _reconcile_method_names 的注释）。
-_NAME_RECONCILE_SIMILARITY = 0.80
+#: docs/61 r6j 实测：encode_message_roundtrip ↔ encode_decode_message 得分 0.779
+#: （共同 token 2 个、仅换一个词），0.80 阈值拒绝导致第 3 次尝试仍整份拒收；下调到 0.75，
+#: 仍高于无关名（add_result ↔ add_sum 因共同 token<2 直接 0 分）。
+_NAME_RECONCILE_SIMILARITY = 0.75
 #: 多个候选时，最佳候选须比第二名高出该幅度才允许对齐（避免歧义错配）。
 _NAME_RECONCILE_MARGIN = 0.05
 

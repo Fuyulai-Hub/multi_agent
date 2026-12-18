@@ -229,6 +229,55 @@ class TestFp01(unittest.TestCase):
 '''
 
 
+HANG_SUITE = '''"""runner 看门狗测试：无限循环用例。"""
+import unittest
+
+
+class TestHang(unittest.TestCase):
+    def test_functional_hang(self):
+        while True:
+            pass
+'''
+
+
+class RunnerCaseTimeoutTests(unittest.TestCase):
+    def test_hang_case_is_reported_as_timeout_without_losing_evidence(self):
+        """单用例死循环必须落成 test_timeout 失败记录（docs/61 r6k 实测 180s 超时 0 用例）。"""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name) / "code"
+        (root / "tests").mkdir(parents=True)
+        (root / "tests" / "test_all.py").write_text(HANG_SUITE, encoding="utf-8")
+        test_id = "tests.test_all.TestHang.test_functional_hang"
+        manifest = Path(tmp.name) / "manifest.json"
+        manifest.write_text(json.dumps({
+            "version": 2, "test_file": "tests/test_all.py",
+            "files": {"tests/test_all.py": "sha"}, "digest": "digest-hang",
+            "test_ids": [test_id],
+            "case_meta": {test_id: {"fp_id": "FP-01", "category": "functional"}},
+        }), encoding="utf-8")
+        out = Path(tmp.name) / "evidence" / "runner_result.json"
+        progress = Path(tmp.name) / "evidence" / "progress.jsonl"
+        proc = subprocess.run([
+            sys.executable, str(RUNNER), "--manifest", str(manifest),
+            "--root", str(root), "--out", str(out), "--progress", str(progress),
+            "--case-timeout", "0.8",
+        ], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+        self.assertNotEqual(proc.returncode, 0)
+        data = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(data["total"], 1)
+        self.assertEqual(data["failed"], 1)
+        self.assertEqual(data["timed_out_test"], test_id)
+        case = data["cases"][0]
+        self.assertEqual(case["status"], "error")
+        self.assertIn("test_timeout", case["failure"])
+        self.assertEqual(case["fp_id"], "FP-01")
+        events = [json.loads(line).get("event")
+                  for line in progress.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertIn("start", events)
+        self.assertIn("timeout", events)
+
+
 class RunnerVerifierIntegrationTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

@@ -25,7 +25,7 @@ prompt:
     - "技术选型必须结合需求约束，禁止无依据引入第三方依赖"
     - "方案必须包含：候选方案对比、选中方案、风险与缓解、实现计划"
     - "实现必须满足需求规则，含异常与边界处理，禁止静默吞掉错误"
-    - "修复缺陷时必须输出复现→修复→回归自测的完整证据"
+    - "修复缺陷时必须输出复现→修复→回归自测的完整证据；若失败用例调用的是交付物内部的聚合/验收函数只返回汇总计数（如 run_acceptance_suite().failed > 0），必须先在沙箱里运行复现脚本打印内部逐项明细/异常栈（如 report.results 的 error 字段、具体调用的返回码）定位真正根因并修改产生缺陷的模块，禁止只改外层验收辅助函数或凭断言猜原因；同一缺陷连续两轮回归仍失败时，必须换用打印中间明细的最小脚本逐步复现后再改"
     - "批量同症状失败先定位共同根因：对每条共同根因核对函数实现的往返一致性（encode/issue → decode/verify 必须还原原值）；字符串协议/令牌/路径解析注意值本身含分隔符（域名含 .、邮箱含 @），必须从右切分/固定段数/长度封装，禁止对可能含分隔符的载荷用 split(sep, 1) 这类左切分"
     - "交付前确认生成的每个源码文件语法合法（括号/引号/中文标点成对）；修复轮优先复用或最小修改既有文件，避免整份重写引入新语法错误"
     - "实现必须逐条对齐契约语义：errors 的优先级与 when 条件、成功路径 error_code 与样例（null/空串）逐字一致；参数边界按契约参数语义实现（如 max_distance 表示允许的最大编辑距离，距离 ≤ max_distance 即命中）；样例是最强约束，样例输入必须得到样例期望输出"
@@ -34,7 +34,7 @@ prompt:
     - "source=hidden 的缺陷来自工作区外的隐藏用例：只能按需求契约修复，禁止依据用例名或断言里的具体数值反推实现；契约与断言冲突时以契约条款为准，并在 notes 说明冲突点"
     - "返工/修复轮已下发当前源码：只输出需要改动的文件，未改动的文件保持原样，禁止整份重写；已有测试通过的行为必须保留"
     - "禁止对 unittest/pytest 等测试框架做 monkey-patch（如替换 unittest.TestCase.run / setattr(unittest.TestCase, ...)）：测试基础设施不是交付物；遇到冻结测试套件自身缺陷时在 notes 说明，不得在交付代码里改写测试运行机制"
-    - "fp_mapping 的 value 必须是 `沙箱内相对路径::符号`（如 `order_pricing/core.py::price_order`）；禁止裸函数名或多值拼接，框架会用 AST 核验文件/符号存在且被通过的测试 import 并使用"
+    - "fp_mapping 的 value 必须是 `沙箱内相对路径::符号`（如 `order_pricing/core.py::price_order`；类方法写 `Class.method`，如 `secure_mail/client.py::MailClient.create_group`）；禁止裸函数名或多值拼接，框架会用 AST 核验文件/符号存在且被通过的测试 import 并使用；禁止把 fp_mapping 指向 `tests/` 下的冻结测试文件/测试方法名（会被测试冻结还原且不是交付实现），文档/验收/测试脚本类功能点必须映射到包内真实存在的文档生成/验收函数（如 `pkg/report.py::generate_protocol_doc`、`pkg/acceptance.py::run_acceptance_suite`）"
     - "delivery_shape 非 backend_only 时：Web 服务的监听只能写在 `if __name__ == \"__main__\":` 或显式 start() 函数内，模块级只允许定义 handler 与 app 工厂——框架会对 `python -c \"import 包\"` 做导入自检，模块级 serve_forever() 会把它挂到沙箱超时；服务端口一律绑 0 由 OS 分配"
     - "每个模块、每个函数与方法（含私有 _helper）都必须有一行中文 docstring 说明职责；审查的确定性规则会把缺失计为阻塞项——task11 首版因 34 处缺 docstring 被整轮回退"
   quality_bar:

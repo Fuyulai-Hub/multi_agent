@@ -191,6 +191,17 @@ class AuditHelperTests(unittest.TestCase):
         self.assertIn("test_boundary_f_lim", user)
         self.assertIn("contract_ref", user)
 
+    def test_arbitration_prompt_flags_implicit_shared_state_as_test_defect(self):
+        """r6l 实测：recall_mail(..., {}) 期望发现另一实例 compose_mail 创建的邮件 → 无契约依据。"""
+        from mas.testaudit import build_arbitration_prompt
+        _system, user = build_arbitration_prompt(
+            _SPEC, [{"path": "tests/t.py", "content": _VISIBLE_SRC}],
+            [{"test": "T.test_boundary_f_lim", "fp_id": "FP-01", "category": "boundary",
+              "message": "AssertionError: MAIL_NOT_FOUND != NOT_OWNER"}], suite_kind="hidden")
+        self.assertIn("未在契约中声明共享状态", user)
+        self.assertIn("cross_domain_registry", user)
+        self.assertIn("正向推导", user)
+
     def test_merge_cases_fills_missing_methods_from_old(self):
         from mas.testaudit import merge_cases_by_method
         partial = [dict(_VISIBLE_CASES[2], expect="2")]

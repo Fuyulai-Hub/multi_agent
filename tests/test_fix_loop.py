@@ -165,6 +165,46 @@ class BugViewTests(_Harness):
         })
         self.assertEqual(view["test"], "tests.test_all.TestSuite.test_a")
 
+    def test_hidden_bug_view_keeps_impl_defect_arbitration(self) -> None:
+        """隐藏缺陷的 impl_defect 仲裁 reason/contract_ref 随研发视图下发。"""
+        view = DeveloperAgent._bug_view({
+            "id": "BUG-h", "fp_id": "FP-15", "category": "functional", "status": "open",
+            "source": "hidden", "symptom": "AssertionError: [] is not true",
+            "test": "tests.test_hidden_fp15.HiddenFp15Tests.test_functional_search",
+            "arbitration": {
+                "verdict": "impl_defect", "reason": "search_mail('meet',1) 应命中 meeting",
+                "contract_ref": "FP-15 acceptance_criteria"},
+        })
+        self.assertNotIn("test", view)
+        self.assertTrue(view["case_ref"].startswith("hidden-"))
+        self.assertEqual(view["arbitration"]["verdict"], "impl_defect")
+        self.assertIn("meet", view["arbitration"]["reason"])
+
+
+class DeveloperPerceiveRedactionTests(_Harness):
+    def test_hidden_test_method_name_redacted_in_brief(self) -> None:
+        """感知段原始产物转储里的隐藏用例方法名同样要脱敏（docs/61 r6h 实测）。"""
+        hidden_test = "tests.test_hidden_fp15.HiddenFp15Tests.test_functional_search"
+        ref = DeveloperAgent._hidden_case_ref(hidden_test)
+        brief = f'{{"items": [{{"id": "BUG-h", "test": "{hidden_test}", "source": "hidden"}}]}}'
+        found = {"bug_reports": {"items": [
+            {"id": "BUG-h", "test": hidden_test, "source": "hidden"}]}}
+
+        class _Board:
+            def require(self, names):  # noqa: ANN001 - 测试桩
+                return dict(found), []
+
+            def brief(self, names, max_chars_per_item=0, data=None):  # noqa: ANN001
+                return brief
+
+        self.ctx.blackboard = _Board()
+        self.ctx.bus = SimpleNamespace(digest=lambda role: "")
+        perception = self.agent.perceive(self._task())
+        self.assertIn(ref, perception.artifacts_brief)
+        self.assertNotIn(hidden_test, perception.artifacts_brief)
+        # found 保留原始数据供框架逻辑使用（_bug_view / case_ref 仍按原名计算短号）
+        self.assertEqual(perception.found["bug_reports"]["items"][0]["test"], hidden_test)
+
 
 class FixSourcePromptTests(_Harness):
     def _perception_with_source(self):

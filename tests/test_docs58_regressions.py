@@ -207,6 +207,26 @@ class PublicApiContractTests(unittest.TestCase):
         self.assertIn("public_api_return_field_name_invalid:pkg.send:1bad", errors)
         self.assertIn("public_api_return_field_type_missing:pkg.send.no_type", errors)
 
+    def test_function_returning_declared_data_class_may_omit_returns(self):
+        """返回类型在同表数据类条目里已冻结字段清单时，函数条目允许省略重复 returns。
+
+        docs/61 r6h 实测：Product 输出了 PhishingResult/AcceptanceReport 数据类与
+        is_phishing/run_acceptance_suite 函数，但 2/28 函数漏写 returns 被拒收，
+        整轮 intake 1 步失败。
+        """
+        report = self._item(symbol="AcceptanceReport", kind="class",
+                            signature="AcceptanceReport()", purpose="报告",
+                            returns=[{"name": "total", "type": "int"}])
+        fn = self._item(module="pkg.report", symbol="run_suite",
+                        signature="run_suite() -> AcceptanceReport", purpose="跑")
+        self.assertEqual(validate_public_api({"public_api": [report, fn]}), [])
+
+    def test_function_returning_undeclared_data_class_still_rejected(self):
+        fn = self._item(module="pkg.report", symbol="run_suite",
+                        signature="run_suite() -> AcceptanceReport", purpose="跑")
+        errors = validate_public_api({"public_api": [fn]})
+        self.assertIn("public_api_returns_missing:pkg.report.run_suite", errors)
+
     def test_class_without_methods_is_rejected(self):
         errors = validate_public_api({"public_api": [
             self._item(symbol="Limiter", kind="class",
@@ -249,6 +269,42 @@ class PublicApiContractTests(unittest.TestCase):
     def test_absent_public_api_is_not_an_error(self):
         self.assertEqual(validate_public_api({}), [])
         self.assertEqual(validate_public_api({"public_api": None}), [])
+
+    def test_class_constructor_returning_itself_needs_no_returns(self):
+        """r6o 实测：SessionManager(...) -> SessionManager 不应因名字含 Session 被拒。"""
+        item = self._item(
+            module="pkg.security", symbol="SessionManager", kind="class",
+            signature="SessionManager(server_secret: str) -> SessionManager",
+            methods=[{"name": "issue", "signature": "issue(u: str) -> str",
+                      "returns": "token str"}])
+        self.assertEqual(validate_public_api({"public_api": [item]}), [])
+
+    def test_function_point_without_public_symbol_is_rejected(self):
+        """r6m 实测：FP-16 文档/验收类功能点未对应任何 public_api 符号 → fp_mapping 死循环。"""
+        spec = {
+            "function_points": [
+                {"id": "FP-01", "title": "发送", "description": "调用 send(x) 发送",
+                 "inputs": ["send(x)"], "rules": ["send 成功返回 true"]},
+                {"id": "FP-16", "title": "文档与验收", "description": "产出协议说明与测试脚本",
+                 "inputs": ["全部功能点实现"], "rules": ["文档含四个标题"]},
+            ],
+            "public_api": [self._item(signature="send(x: str) -> bool")],
+        }
+        errors = validate_public_api(spec)
+        self.assertIn("function_point_missing_public_api_symbol:FP-16", errors)
+        self.assertNotIn("function_point_missing_public_api_symbol:FP-01", errors)
+
+    def test_function_point_symbol_match_is_word_bounded(self):
+        """符号名必须是整词出现：符号 send 不能被 description 里的 sender 误命中。"""
+        spec = {
+            "function_points": [
+                {"id": "FP-01", "title": "发送", "description": "sender 字段处理",
+                 "inputs": ["sender 参数"], "rules": ["返回布尔"]},
+            ],
+            "public_api": [self._item(signature="send(x: str) -> bool")],
+        }
+        self.assertIn("function_point_missing_public_api_symbol:FP-01",
+                      validate_public_api(spec))
 
     def test_real_run_spec_fails_the_new_validation(self):
         """本次运行的 30 符号清单（只有签名）必须被新校验拒收。"""
@@ -671,6 +727,8 @@ class ReporterRecoveryTests(unittest.TestCase):
     def test_placeholder_detection(self):
         self.assertTrue(looks_like_placeholder("完整验收报告见本报告 Markdown 正文；最终结论为 reject。"))
         self.assertTrue(looks_like_placeholder(""))
+        # docs/61 r6q：模型写「见本文件正文：report 节点验收报告（Markdown）。」
+        self.assertTrue(looks_like_placeholder("见本文件正文：report 节点验收报告（Markdown）。"))
         self.assertFalse(looks_like_placeholder("# 验收报告\n" + "正文内容。" * 60))
 
     def test_prose_outside_fence(self):

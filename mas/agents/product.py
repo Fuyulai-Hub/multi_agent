@@ -584,8 +584,10 @@ class ProductAgent(BaseAgent):
                 # 避免把注定失败（换实现也过不了）的隐藏用例冻结到验收门禁。
                 outcome = validate_generated_suite(generation.data, frozen_spec)
                 if outcome["errors"]:
+                    # 错误清单不截断到 8 条：修复块要给模型完整待修项，截断会让每轮只修
+                    # 前几条、反复重生成（docs/61 r6j 实测 60+ 用例套件一次可产生 10+ 错误）。
                     raise HiddenSuiteError(
-                        "隐藏套件结构校验失败: " + "; ".join(outcome["errors"][:8]))
+                        "隐藏套件结构校验失败: " + "; ".join(outcome["errors"][:24]))
                 fallback_valid = {"data": generation.data, "attempt": attempt, "audit_issues": [],
                                   "generation": generation.to_dict()}
                 audit_issues: List[Dict[str, str]] = []

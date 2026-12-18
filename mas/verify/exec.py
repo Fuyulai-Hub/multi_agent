@@ -85,6 +85,21 @@ def _isolated_workspace(sandbox: Any, target: Path) -> Any:
     return clone
 
 
+def _test_case_timeout(sandbox: Any) -> float:
+    """单用例看门狗超时（秒）：来自 runtime.test_case_timeout_s，且必须小于沙箱总超时。"""
+    runtime = getattr(getattr(sandbox, "config", None), "runtime", None) or {}
+    try:
+        value = float(runtime.get("test_case_timeout_s", 0) or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    if value <= 0:
+        return 0.0
+    outer = float(getattr(sandbox, "timeout", 0) or 0)
+    if outer > 0 and value >= outer:
+        value = max(1.0, outer - 30.0)
+    return value
+
+
 def _suite_env(sandbox: Any, service_cmd: Optional[List[str]],
                log_path: str, service_cwd: str = "") -> Dict[str, str]:
     """测试进程的环境：PYTHONPATH 带上 .mas_verify，服务命令/目录/日志/白名单从框架侧注入。
@@ -140,6 +155,8 @@ def execute_frozen_suite(
     # 写空文件同样保证「本轮没跑出结果时读不到旧证据」：空文件解析为 None，
     # 与文件不存在走同一条 fail-closed 分支。
     result_path.write_text("", encoding="utf-8")
+    progress_path = io_dir / "runner_progress.jsonl"
+    progress_path.write_text("", encoding="utf-8")
 
     install_runner(sandbox)
     install_testkit(sandbox)
@@ -147,12 +164,14 @@ def execute_frozen_suite(
     if container:
         manifest_arg = f"{CONTAINER_EVIDENCE_DIR}/test_manifest.json"
         out_arg = f"{CONTAINER_EVIDENCE_DIR}/runner_result.json"
+        progress_arg = f"{CONTAINER_EVIDENCE_DIR}/runner_progress.jsonl"
         root_arg = "/workspace"
         mounts = [(str(io_dir.resolve()), CONTAINER_EVIDENCE_DIR)]
         service_log = f"{CONTAINER_EVIDENCE_DIR}/service.log"
     else:
         manifest_arg = str(manifest_path.resolve())
         out_arg = str(result_path.resolve())
+        progress_arg = str(progress_path.resolve())
         root_arg = str(Path(sandbox.root).resolve())
         mounts = None
         service_log = str((io_dir / "service.log").resolve())
@@ -162,7 +181,11 @@ def execute_frozen_suite(
         "--manifest", manifest_arg,
         "--root", root_arg,
         "--out", out_arg,
+        "--progress", progress_arg,
     ]
+    case_timeout = _test_case_timeout(sandbox)
+    if case_timeout > 0:
+        cmd += ["--case-timeout", str(int(case_timeout))]
     if only:
         cmd += ["--only", str(only)]
     exec_result = sandbox.run(
@@ -222,6 +245,8 @@ def execute_hidden_suite(
     # 写空文件同样保证「本轮没跑出结果时读不到旧证据」：空文件解析为 None，
     # 与文件不存在走同一条 fail-closed 分支。
     result_path.write_text("", encoding="utf-8")
+    progress_path = io_dir / "runner_progress.jsonl"
+    progress_path.write_text("", encoding="utf-8")
 
     # 隐藏套件在隔离副本里执行：不改写交付工作区（否则 code_hash 被测试自身的
     # 运行时写入打乱，门禁重算必然与 attestation/review 不一致）。
@@ -234,6 +259,7 @@ def execute_hidden_suite(
     if container:
         manifest_arg = f"{CONTAINER_EVIDENCE_DIR}/test_manifest.json"
         out_arg = f"{CONTAINER_EVIDENCE_DIR}/runner_result.json"
+        progress_arg = f"{CONTAINER_EVIDENCE_DIR}/runner_progress.jsonl"
         root_arg = CONTAINER_HIDDEN_DIR
         workdir_arg = "/workspace"
         mounts: Optional[List[tuple]] = [
@@ -245,6 +271,7 @@ def execute_hidden_suite(
     else:
         manifest_arg = str(manifest_path.resolve())
         out_arg = str(result_path.resolve())
+        progress_arg = str(progress_path.resolve())
         root_arg = str(frozen_dir)
         workdir_arg = str(Path(run_sandbox.root).resolve())
         mounts = None
@@ -258,7 +285,11 @@ def execute_hidden_suite(
         "--root", root_arg,
         "--workdir", workdir_arg,
         "--out", out_arg,
+        "--progress", progress_arg,
     ]
+    case_timeout = _test_case_timeout(sandbox)
+    if case_timeout > 0:
+        cmd += ["--case-timeout", str(int(case_timeout))]
     env_extra = _suite_env(run_sandbox, service_cmd, service_log,
                            service_cwd="/workspace" if container else "")
     env_extra["PYTHONPATH"] = pythonpath

@@ -869,6 +869,15 @@ class TesterAgent(BaseAgent):
             # 冻结文件被篡改或仅是验证口径缺口时不放开，避免“改测试”成为通过手段。
             reopen_reasons = set(attestation.get("reasons") or []) - {
                 "test_files_changed_during_execution", "verification_gap"}
+            if parsed.get("timed_out_test"):
+                # 单用例执行超时是交付物缺陷（死循环/阻塞/超慢算法），不是套件自身失效：
+                # 看门狗只会留下超时用例这一条记录（其余用例记 manifest_cases_not_executed），
+                # 保留冻结套件，下一轮只改代码重跑同一套件（r6k 实测 10MB 附件加密 O(n^2)
+                # 卡死 180s → 0 用例 → 套件被判失效重生成，偏离到覆盖缺口死循环）。
+                reopen_reasons = {
+                    reason for reason in reopen_reasons
+                    if not str(reason).startswith("manifest_cases_not_executed")
+                }
             if reopen_reasons:
                 verifier.invalidate("; ".join(sorted(reopen_reasons)))
         elif root_cause.get("category") == "test_suite_defect":

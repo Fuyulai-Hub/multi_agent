@@ -124,8 +124,46 @@ _PROFILE_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _RUN_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,80}")
 
 
+def _live_stream_active(run_dir: Path) -> bool:
+    """llm_live.jsonl 的最后一条完整记录是否仍是进行中的模型调用（有 start 无 end）。
+
+    长模型调用（隐藏套件生成实测 12+ 分钟）期间事件日志可能完全静默，但实时流持续
+    在写 delta；最后一条完整记录不是 end 就说明模型调用尚未收尾。
+    """
+    path = run_dir / LIVE_FILE_NAME
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return False
+    if size <= 0:
+        return False
+    try:
+        with path.open("rb") as handle:
+            handle.seek(max(0, size - 8192))
+            chunk = handle.read().decode("utf-8", errors="replace")
+    except OSError:
+        return False
+    for line in reversed(chunk.splitlines()):
+        text = line.strip()
+        if not text:
+            continue
+        try:
+            row = json.loads(text)
+        except json.JSONDecodeError:
+            continue          # seek 落在行中间或残行，继续向前找完整行
+        if isinstance(row, dict) and row.get("type"):
+            return str(row.get("type")) != "end"
+    return False
+
+
 def run_finished(run_dir: Path, run_id: str) -> bool:
-    """判定一次运行是否已结束：产出 run_summary，或异常终止（error.log / 事件长期无新增）。"""
+    """判定一次运行是否已结束：产出 run_summary，或异常终止（error.log / 事件长期无新增）。
+
+    事件长期无新增的判据还要看实时模型流：流式单次上限 1800s，隐藏套件生成本身
+    可能十几分钟不产生事件；若最后一条 live 记录仍是进行中的模型调用（或 live 文件
+    本身刚更新过），绝不能把运行误判成已结束（docs/61 r6o 实测面板在第 600s 把仍在
+    生成的运行标成「已完成」）。悬空 live 调用超过 40 分钟仍未收尾才按中断处理。
+    """
     if (run_dir / "run_summary.json").exists():
         return True
     if (run_dir.parent / f"{run_id}.error.log").exists():
@@ -134,7 +172,16 @@ def run_finished(run_dir: Path, run_id: str) -> bool:
     if not events_path.exists():
         return False
     try:
-        return (time.time() - events_path.stat().st_mtime) > RUN_STALE_SECONDS
+        latest = events_path.stat().st_mtime
+        live_path = run_dir / LIVE_FILE_NAME
+        try:
+            latest = max(latest, live_path.stat().st_mtime)
+        except OSError:
+            pass
+        idle = time.time() - latest
+        if idle <= RUN_STALE_SECONDS:
+            return False
+        return not (_live_stream_active(run_dir) and idle <= 2400)
     except OSError:
         return True
 

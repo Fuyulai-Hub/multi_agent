@@ -46,18 +46,22 @@ collaboration:
     require_closure: true          # 未闭环的歧义将阻塞验收（见 acceptance 门禁）
 
   # 回退策略：某个节点判定不通过时退回目标 + 最大次数
+  # docs/61 复盘（r6m/r6n/r6p 实测）：复杂需求单轮可能暴露几十个缺陷，模型收敛
+  # 呈 0→18→52→63/68 的渐进曲线；4 次 test 回退在最后 5 条缺陷时耗尽、review 在
+  # 第 4 次才正确收敛的情况都出现过。预算各放宽 1 次，全局上限同步放宽到 12
+  # （仍由 max_total_rollbacks 兜底防死循环）。
   rollback:
     review:
       target: implement
-      max_attempts: 3
+      max_attempts: 4
       reason: "代码审查未通过，退回研发修复阻塞问题"
     test:
       target: optimize
-      max_attempts: 4
+      max_attempts: 5
       reason: "业务测试失败，退回研发进行缺陷修复"
     acceptance:
       target: optimize
-      max_attempts: 3
+      max_attempts: 4
       reason: "验收门禁未通过，退回上一步优化后重新测试"
 
   # 回退次数耗尽后的升级策略：fail_run_and_report（继续出报告并标注不通过）/ abort
@@ -73,4 +77,4 @@ collaboration:
   guards:
     require_declared_artifacts: true     # 节点必须产出其声明的产物
     forbid_self_loop: true               # 禁止节点直接转移到自身（回退须走回退策略）
-    max_total_rollbacks: 10              # 全局回退上限（兜底防死循环；docs/60 4+3+3）
+    max_total_rollbacks: 12              # 全局回退上限（兜底防死循环；docs/61 4+5+4 之外的全局余量）

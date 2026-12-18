@@ -287,6 +287,32 @@ class TestHidden(unittest.TestCase):
         self.assertIn("def test_functional_fp02_no_plain_password(",
                       out["files"][0]["content"])
 
+    def test_one_word_replaced_name_mismatch_is_reconciled(self):
+        """docs/61 r6j 实测：encode_message_roundtrip ↔ encode_decode_message 得分 0.779。
+
+        共同 token 2 个、仅换一个词，应视为同一用例的命名不一致并自动重命名 def。
+        """
+        from mas.hidden import validate_generated_suite
+        case = {"id": "TH-FP-01-functional-encode_message-roundtrip", "fp_id": "FP-01",
+                "op": "encode_message", "name": "roundtrip", "category": "functional",
+                "call": "decode_message(encode_message(fields))", "expect": "roundtrip"}
+        suite = '''"""隐藏用例（方法名写成 encode_decode_message）。"""
+import unittest
+
+
+class TestHidden(unittest.TestCase):
+    def test_functional_encode_decode_message(self):
+        self.assertTrue(True)
+'''
+        data = {"files": [{"path": "tests/test_hidden.py", "content": suite}],
+                "cases": [case]}
+        spec = {"function_points": [_spec()["function_points"][0]]}
+        out = validate_generated_suite(data, spec)
+        self.assertEqual(out["errors"], [])
+        self.assertEqual(out["reconciled"],
+                         [{"from": "test_functional_encode_decode_message",
+                           "to": "test_functional_encode_message_roundtrip"}])
+
     def test_unrelated_method_name_is_not_reconciled(self):
         """非前后缀关系的错名不能靠重命名蒙混过关（保持原有拒绝口径）。"""
         from mas.hidden import validate_generated_suite

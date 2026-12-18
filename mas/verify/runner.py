@@ -26,12 +26,13 @@ import importlib.util
 import json
 import os
 import sys
+import threading
 import time
 import traceback
 import unittest
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 __all__ = ["RUNNER_NAME", "main", "run_manifest"]
 
@@ -51,10 +52,62 @@ class _SuiteResult(unittest.TestResult):
     的 ``TestSuite`` 管理类级夹具，只负责把每条用例的结果落到独立记录。
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        progress_path: str = "",
+        case_timeout: float = 0.0,
+        on_timeout: Optional[Callable[[str], None]] = None,
+    ) -> None:
         super().__init__()
         self.records: Dict[str, Dict[str, Any]] = {}
         self._started = 0.0
+        self._progress_path = Path(progress_path) if progress_path else None
+        self._case_timeout = float(case_timeout or 0.0)
+        self._on_timeout = on_timeout
+        self._timer: Optional[threading.Timer] = None
+
+    def _progress(self, event: str, test_id: str = "", **extra: Any) -> None:
+        """把执行进度逐行落盘（工作区之外的证据目录），供超时后定位卡住的用例。"""
+        if self._progress_path is None:
+            return
+        try:
+            line = json.dumps(
+                {"event": event, "test_id": test_id, "ts": round(time.time(), 3), **extra},
+                ensure_ascii=False,
+            )
+            self._progress_path.parent.mkdir(parents=True, exist_ok=True)
+            with self._progress_path.open("a", encoding="utf-8") as handle:
+                handle.write(line + "\n")
+                handle.flush()
+        except OSError:
+            pass
+
+    def _cancel_timeout(self) -> None:
+        timer = self._timer
+        self._timer = None
+        if timer is not None:
+            timer.cancel()
+
+    def _arm_timeout(self, test_id: str) -> None:
+        self._cancel_timeout()
+        if self._case_timeout <= 0 or self._on_timeout is None:
+            return
+
+        def _fire() -> None:
+            try:
+                self._progress("timeout", test_id)
+            except Exception:  # noqa: BLE001 - 超时回调必须尽力落盘
+                pass
+            try:
+                self._on_timeout(test_id)  # type: ignore[misc]
+            except Exception:  # noqa: BLE001
+                os._exit(1)
+
+        timer = threading.Timer(self._case_timeout, _fire)
+        timer.daemon = True
+        self._timer = timer
+        timer.start()
 
     def _entry(self, test: unittest.TestCase) -> Dict[str, Any]:
         return self.records.setdefault(str(test.id()), {
@@ -92,9 +145,15 @@ class _SuiteResult(unittest.TestResult):
         super().startTest(test)
         self._entry(test)
         self._started = time.perf_counter()
+        test_id = str(test.id())
+        self._progress("start", test_id)
+        self._arm_timeout(test_id)
 
     def stopTest(self, test: unittest.TestCase) -> None:
-        self._entry(test)["duration"] = time.perf_counter() - self._started
+        self._cancel_timeout()
+        entry = self._entry(test)
+        entry["duration"] = time.perf_counter() - self._started
+        self._progress("end", str(test.id()), status=str(entry.get("status") or "passed"))
         super().stopTest(test)
 
     def addError(self, test: unittest.TestCase, err: Any) -> None:
@@ -224,11 +283,18 @@ def run_manifest(
     *,
     only: str = "",
     workdir: str = "",
+    progress_path: str = "",
+    case_timeout: float = 0.0,
+    out_path: str = "",
 ) -> Tuple[Dict[str, Any], int]:
     """执行冻结清单并返回 (结果, exit_code)。
 
     - ``only`` 仅用于研发的定向回归（按 test_id 子串过滤清单内用例），
       不能扩大执行集合；测试文件本身没有选择权。
+    - ``case_timeout`` > 0 时启用单用例看门狗：用例执行超过该秒数（死循环/阻塞/
+      超慢算法）立即把该用例记为 ``test_timeout`` 错误、写完整结果文件并硬退出，
+      不再让整轮卡到沙箱超时后「零逐用例记录」导致无缺陷可修（r6k 实测 10MB 附件
+      加密 O(n^2) 卡死 → 180s 超时 → 0 用例/0 缺陷 → 反复空转）。
     """
     started = time.perf_counter()
     manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
@@ -337,7 +403,40 @@ def run_manifest(
         target = Path(workdir).resolve()
         if target.is_dir():
             os.chdir(target)
-    suite_result = _SuiteResult()
+    def _on_case_timeout(test_id: str) -> None:
+        failure = (f"test_timeout: 用例执行超过 {int(case_timeout)}s 未结束"
+                   "（疑似死循环/阻塞或超慢算法），已中止本轮执行")
+        record = _record(test_id, "error", float(case_timeout), failure, manifest)
+        payload = {
+            "version": RUNNER_VERSION,
+            "runner": {
+                "name": RUNNER_NAME,
+                "version": RUNNER_VERSION,
+                "manifest_digest": str(manifest.get("digest") or ""),
+                "started_at": str((result.get("runner") or {}).get("started_at") or ""),
+            },
+            "manifest_test_ids": all_ids,
+            "unexpected_test_ids": [],
+            "error": "",
+            "cases": [record],
+            "total": 1,
+            "passed": 0,
+            "failed": 1,
+            "duration_ms": int(case_timeout * 1000),
+            "timed_out_test": test_id,
+        }
+        if out_path:
+            try:
+                _write_json(Path(out_path), payload)
+            except OSError:
+                pass
+        os._exit(1)
+
+    suite_result = _SuiteResult(
+        progress_path=progress_path,
+        case_timeout=case_timeout,
+        on_timeout=_on_case_timeout if out_path else None,
+    )
     interrupted = ""
     if planned:
         try:
@@ -421,12 +520,22 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--only", default="", help="可选：按 test_id 子串过滤（仅研发定向回归）")
     parser.add_argument("--workdir", default="",
                         help="可选：用例执行阶段的工作目录（隐藏套件指交付物根目录）")
+    parser.add_argument("--progress", default="",
+                        help="可选：逐用例进度日志路径（start/end/timeout，工作区之外）")
+    parser.add_argument("--case-timeout", type=float, default=0.0,
+                        help="可选：单用例执行超时秒数（0=关闭看门狗）")
     args = parser.parse_args(argv)
 
-    out_path = Path(args.out)
+    out_path = Path(args.out).resolve()
+    progress_path = str(Path(args.progress).resolve()) if args.progress else ""
     try:
-        result, code = run_manifest(args.manifest, args.root, only=str(args.only or ""),
-                                    workdir=str(args.workdir or ""))
+        result, code = run_manifest(
+            args.manifest, args.root, only=str(args.only or ""),
+            workdir=str(args.workdir or ""),
+            progress_path=progress_path,
+            case_timeout=float(args.case_timeout or 0.0),
+            out_path=str(out_path),
+        )
     except BaseException as exc:  # noqa: BLE001 - runner 自身失败也必须留下可诊断记录
         traceback.print_exc()
         result = {

@@ -88,6 +88,35 @@ class DeveloperAgent(BaseAgent):
             "iteration": task.iteration,
         }
 
+    # ---------------------------------------------------------------- 感知
+    def perceive(self, task: NodeTask) -> Perception:
+        """感知后在研发视图里抹去隐藏用例方法名（与 ``_bug_view`` 同一保密口径）。
+
+        感知段原始产物转储会把 ``bug_reports`` 里的 ``test`` 字段原样带进 Prompt，
+        绕过 ``_bug_view`` 的 ``case_ref`` 脱敏（docs/61 r6h 实测 optimize 提示词里
+        能看到隐藏用例方法名，诱导模型按名字反推实现）。这里只在进 Prompt 的 brief
+        文本里替换为稳定短号，``found`` 里的原始数据保持不变供框架逻辑使用。
+        """
+        perception = super().perceive(task)
+        bugs = perception.found.get("bug_reports") or {}
+        items = bugs.get("items") if isinstance(bugs, dict) else None
+        brief = perception.artifacts_brief
+        if not brief or not isinstance(items, list):
+            return perception
+        for item in items:
+            if not isinstance(item, dict) or str(item.get("source") or "") != "hidden":
+                continue
+            test_ref = str(item.get("test") or "")
+            if test_ref and test_ref in brief:
+                brief = brief.replace(test_ref, self._hidden_case_ref(test_ref))
+        perception.artifacts_brief = brief
+        return perception
+
+    @staticmethod
+    def _hidden_case_ref(test_ref: str) -> str:
+        """隐藏用例方法名 → 不可反推的稳定短号。"""
+        return "hidden-" + hashlib.sha1(test_ref.encode("utf-8")).hexdigest()[:8]
+
     @staticmethod
     def _bug_view(item: Dict[str, Any]) -> Dict[str, Any]:
         """缺陷在研发视图里的裁剪版本。
@@ -96,13 +125,13 @@ class DeveloperAgent(BaseAgent):
         的方法名。把方法名交给模型会诱导它按名字反推实现（reconx-core-02 实测：
         ``..._config_error_catch_as_value_error`` 让模型把 ReconError 改成继承
         ValueError，直接违反契约里 ``ReconError(Exception)`` 的声明）。这里只保留
-        需求侧的定位信息（功能点/类别/症状），用例引用换成不可反推的稳定短号。
+        需求侧的定位信息（功能点/类别/症状/仲裁结论），用例引用换成不可反推的稳定短号。
         """
         view = {key: item.get(key) for key in
-                ("id", "fp_id", "op", "category", "severity", "symptom", "status", "source")}
+                ("id", "fp_id", "op", "category", "severity", "symptom", "status",
+                 "source", "arbitration")}
         if str(item.get("source") or "") == "hidden":
-            ref = hashlib.sha1(str(item.get("test") or "").encode("utf-8")).hexdigest()[:8]
-            view["case_ref"] = f"hidden-{ref}"
+            view["case_ref"] = DeveloperAgent._hidden_case_ref(str(item.get("test") or ""))
         else:
             view["test"] = item.get("test")
         return view

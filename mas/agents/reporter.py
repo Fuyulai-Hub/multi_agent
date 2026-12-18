@@ -18,8 +18,11 @@ __all__ = ["ReporterAgent"]
 
 #: 模型把 markdown 字段写成「正文在别处」的占位句时的特征（2026-12-17 实测）。
 #: 典型形态：「完整验收报告见本报告 Markdown 正文；最终结论为 reject。」——正文其实在
-#: 代码围栏**外面**，只是 JSON 块里塞了一句指路的话。
-_PLACEHOLDER_MARKERS = ("见本报告", "见同文档", "见上文", "见正文", "详见", "略", "同上", "...")
+#: 代码围栏**外面**，只是 JSON 块里塞了一句指路的话。r6q 还出现过「见本文件正文：
+#: report 节点验收报告（Markdown）。」，因此用模式匹配而不是固定短语表。
+_PLACEHOLDER_RE = re.compile(
+    r"(?:详见|参见|见)\s*[^\n]{0,16}?(?:正文|报告|文档|上文)|略|同上|\.\.\.|…"
+)
 
 
 def prose_outside_fence(text: str) -> str:
@@ -39,7 +42,7 @@ def looks_like_placeholder(markdown: str) -> bool:
         return True
     if len(text) > 200:
         return False
-    return any(marker in text for marker in _PLACEHOLDER_MARKERS)
+    return bool(_PLACEHOLDER_RE.search(text))
 
 
 class ReporterAgent(BaseAgent):
@@ -79,9 +82,15 @@ class ReporterAgent(BaseAgent):
         markdown = str(data.get("markdown", ""))
         json_summary = dict(data.get("json") or {})
         # 模型把正文写在代码围栏之外、JSON 里的 markdown 只填了一句「正文见别处」时，
-        # 落盘报告只剩 262 字节（2026-12-17 实测，docs/58）。按围栏外正文回退。
-        if looks_like_placeholder(markdown):
-            prose = prose_outside_fence(getattr(generation, "text", "") or "")
+        # 落盘报告只剩 262 字节（2026-12-17 实测，docs/58）。按围栏外正文回退；同时
+        # 增加通用兜底：markdown 短到不可能是完整报告（<=200 字）而围栏外正文长得多时，
+        # 一律视为占位句回退（docs/61 r6q 实测「见本文件正文」绕过固定短语表，落盘 251B）。
+        prose = prose_outside_fence(getattr(generation, "text", "") or "")
+        short_with_long_prose = (
+            len(markdown.strip()) <= 200 and len(prose) > 400
+            and len(prose) >= 4 * max(1, len(markdown.strip()))
+        )
+        if looks_like_placeholder(markdown) or short_with_long_prose:
             if len(prose) > len(markdown.strip()):
                 markdown = prose
                 self.ctx.events.emit(

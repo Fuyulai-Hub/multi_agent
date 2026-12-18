@@ -133,6 +133,10 @@ runtime:
   # （残留非 langgraph 值会直接 ConfigError）。
   # 运行依赖：langgraph>=1.2,<2.0 + langgraph-checkpoint-sqlite（见 requirements.txt）。
   sandbox_timeout: 180            # 单次沙箱执行超时（秒）
+  # 单用例执行看门狗超时（秒）：超过即把该死循环/阻塞/超慢用例记为 test_timeout 错误并
+  # 写出逐用例结果，避免整轮卡到沙箱超时后 0 用例/0 缺陷反复空转（r6k 实测）；须小于
+  # sandbox_timeout，0=关闭看门狗。
+  test_case_timeout_s: 60
   # 沙箱命令白名单：放行 Python 解释器（含绝对路径/版本号变体）与 node（docs/15 B1，
   # 供 web_fullstack 需求的 JS 交付验证）；shell 解释器仍被硬拒，不受白名单影响。
   # npm/npx（2026-11-03，task12-foodlink-spa-03 复盘）：node 交付物的构建/启动只能经
@@ -267,8 +271,9 @@ runtime:
   # 无 TestCase 类、方法与 cases 不对应）属于输出协议未对齐，回灌错误清单 + 针对性
   # 修复指引（见 ProductAgent._REPAIR_HINTS）重生成即可修复；task09-miniledger-03
   # 实测漏写 FP-14 一条用例就让整轮 1690s 作废，-04 实测两轮修不对（第一轮修好结构
-  # 第二轮引入重名）也整轮作废。3 = 首次 + 两次修复；1 = 关闭修复（回到一次性生成）。
-  hidden_suite_max_attempts: 3
+  # 第二轮引入重名）也整轮作废。docs/61 r6j：77 条套件第 3 次仅剩 1 处方法名不一致
+  # 仍整份拒收导致 intake 重试。4 = 首次 + 三次修复；1 = 关闭修复（回到一次性生成）。
+  hidden_suite_max_attempts: 4
   # 隐藏用例生成的调用预算（2026-10-31 task11 实测）：该调用不在节点 LLM 预算内，
   # 单次请求上限 stream_total_timeout=1800s，叠加内部重试 3 次 × 3 轮尝试后，
   # 首轮实测挂了 69.9 分钟（≈2×1800s 超时 + 1 次成功）。下面两级预算 + 收紧重试：

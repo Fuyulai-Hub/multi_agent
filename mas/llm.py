@@ -75,7 +75,13 @@ def repair_json_text(text: str) -> str:
     while index < length:
         char = text[index]
         if not in_string:
-            out.append(char)
+            # 字符串外误用的全角结构标点（中文模型常见）：规范化为半角 JSON 标点
+            if char == "，":
+                out.append(",")
+            elif char == "：":
+                out.append(":")
+            else:
+                out.append(char)
             if char == '"':
                 in_string = True
             index += 1

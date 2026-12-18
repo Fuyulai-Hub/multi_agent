@@ -1683,6 +1683,21 @@ class Leader:
         return sorted(current & previous)
 
     @staticmethod
+    def _hidden_arbitration_view(entry: Any) -> Dict[str, Any]:
+        """隐藏用例仲裁结论里对研发可行动的部分（impl_defect 才附带）。
+
+        仲裁由产品 Agent 以冻结契约为唯一事实给出，含 reason/contract_ref——它是
+        缺陷症状（仅一行 AssertionError）之外唯一能定位实现缺陷的契约侧信息。
+        """
+        if not isinstance(entry, dict):
+            return {}
+        if str(entry.get("verdict") or "") == "test_defect":
+            return {}
+        return {key: entry.get(key) for key in
+                ("verdict", "kind", "reason", "contract_ref", "suggested_fix", "iteration")
+                if entry.get(key) not in (None, "")}
+
+    @staticmethod
     def _merge_hidden_bugs(
         ctx: AgentContext, node: Any, iteration: int,
         hidden: Dict[str, Any], snapshot: Dict[str, Any],
@@ -1691,18 +1706,36 @@ class Leader:
 
         tester 的可见套件回归不自动闭环 source=hidden 的缺陷（tester._bugs 已豁免）：
         隐藏用例只在 acceptance 现场执行，闭环证据同样只能来自这里的复跑结果。
+        失败用例若已有 impl_defect 仲裁结论，随缺陷一并带上（reason/contract_ref），
+        否则研发只看到一行 AssertionError 无法定位（docs/61 r6h 实测 FP-15/FP-06
+        连续 3 轮 optimize 都未修好）。
         """
         failures = [item for item in ((hidden.get("report") or {}).get("failures") or [])
                     if isinstance(item, dict)]
         bugs = snapshot.get("bug_reports") if isinstance(snapshot.get("bug_reports"), dict) else {}
         items = [dict(item) for item in (bugs.get("items") or []) if isinstance(item, dict)]
         by_test = {str(item.get("test") or ""): item for item in items}
+        arbitrations: Dict[str, Any] = {}
+        run_id = str(getattr(ctx, "run_id", "") or "")
+        config = getattr(ctx, "config", None)
+        workspace_dir = getattr(config, "workspace_dir", None)
+        if run_id and workspace_dir is not None:
+            try:
+                meta = json.loads(
+                    (hidden_suite_dir(workspace_dir, run_id) / "hidden_meta.json")
+                    .read_text(encoding="utf-8"))
+                if isinstance(meta, dict) and verify_signed(meta, config=config):
+                    arbitrations = dict(meta.get("arbitrations") or {})
+            except (OSError, json.JSONDecodeError):
+                arbitrations = {}
         changed = False
         for failure in failures:
             test_ref = str(failure.get("test") or "")
             if not test_ref:
                 continue
             symptom = clip_symptom(failure.get("message") or "")
+            arbitration = Leader._hidden_arbitration_view(
+                arbitrations.get(test_ref.rsplit(".", 1)[-1]))
             prior = by_test.get(test_ref)
             if prior is None:
                 bug = {
@@ -1719,11 +1752,19 @@ class Leader:
                     "evidence": {"report": "artifacts/hidden_test_report",
                                  "log": "evidence/hidden"},
                 }
+                if arbitration:
+                    bug["arbitration"] = arbitration
                 items.append(bug)
                 by_test[test_ref] = bug
                 changed = True
             elif prior.get("source") == "hidden" and prior.get("status") != "open":
                 prior.update({"status": "open", "symptom": symptom})
+                if arbitration:
+                    prior["arbitration"] = arbitration
+                changed = True
+            elif (prior.get("source") == "hidden" and arbitration
+                  and prior.get("arbitration") != arbitration):
+                prior["arbitration"] = arbitration
                 changed = True
         if hidden.get("passed"):
             for item in items:

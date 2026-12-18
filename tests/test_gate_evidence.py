@@ -601,6 +601,46 @@ class GateIntegrationTests(_EvidenceFixture):
         self.assertEqual(hidden3[0].get("verified_by"), "hidden_gate")
         self.assertEqual(bugs3["open"], 0)
 
+    def test_hidden_merge_attaches_impl_defect_arbitration(self):
+        """隐藏用例的 impl_defect 仲裁结论必须随缺陷带给研发（docs/61 r6h 实测）。
+
+        只给一行 AssertionError 时 optimize 连续 3 轮都没定位到 FP-15 搜索前缀命中
+        与 FP-06 会话不被 register 覆盖；仲裁 reason/contract_ref 是契约侧定位信息。
+        """
+        from mas.hidden import record_hidden_arbitrations
+        self._publish_ready(
+            self._freeze_and_attest(), hidden_suite=HIDDEN_SUITE_FAILING)
+        record_hidden_arbitrations(
+            config=self.config, run_id="run-fixed",
+            updates={"test_functional_add_result": {
+                "verdict": "impl_defect", "kind": "impl_defect",
+                "reason": "契约样例 add(1, 2) 期望 3，实现返回 4",
+                "contract_ref": "FP-01 samples", "suggested_fix": "",
+                "iteration": 1}})
+        self._gate()
+        bugs = self.blackboard.get("bug_reports")
+        item = next(i for i in bugs["items"] if i.get("source") == "hidden")
+        arbitration = item.get("arbitration") or {}
+        self.assertEqual(arbitration.get("verdict"), "impl_defect")
+        self.assertIn("add(1, 2)", arbitration.get("reason", ""))
+        self.assertEqual(arbitration.get("contract_ref"), "FP-01 samples")
+
+    def test_hidden_merge_skips_test_defect_arbitration(self):
+        """test_defect 仲裁结论不随缺陷下发（修复责任在测试修订，不在研发）。"""
+        from mas.hidden import record_hidden_arbitrations
+        self._publish_ready(
+            self._freeze_and_attest(), hidden_suite=HIDDEN_SUITE_FAILING)
+        record_hidden_arbitrations(
+            config=self.config, run_id="run-fixed",
+            updates={"test_functional_add_result": {
+                "verdict": "test_defect", "kind": "ungrounded_assertion",
+                "reason": "用例断言了契约未规定的内容",
+                "contract_ref": "", "suggested_fix": "", "iteration": 1}})
+        self._gate()
+        bugs = self.blackboard.get("bug_reports")
+        item = next(i for i in bugs["items"] if i.get("source") == "hidden")
+        self.assertNotIn("arbitration", item)
+
     def test_hidden_recovery_gate_passes_in_same_round(self):
         """隐藏复跑通过的同轮，「无未关闭缺陷」必须按回灌后的 open=0 判定。
 

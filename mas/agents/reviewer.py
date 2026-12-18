@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -141,12 +142,37 @@ class ReviewerAgent(BaseAgent):
         "js_syntax_error": "info",
     }
 
+    #: 需求契约里明确要求网络服务的信号词：命中的 backend_only 任务导入 socket/http
+    #: 属于需求本身而不是可疑外连，network_import 应降为 info（docs/61 r6r 实测：
+    #: 邮箱服务器/客户端需求因 backend_only 下 network_import=major 被连续两轮 review
+    #: 阻塞，而 import socket 正是契约要求）。
+    _NETWORK_REQUIREMENT_RE = re.compile(
+        r"socket|tcp|udp|http|https|websocket|rpc|协议|protocol|服务器|客户端|网络|端口|监听",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _network_required_by_requirement(cls, spec: Dict[str, Any]) -> bool:
+        """需求契约是否明确要求网络通信能力。"""
+        if not isinstance(spec, dict):
+            return False
+        blob = json.dumps(
+            {key: spec.get(key) for key in
+             ("title", "background", "constraints", "function_points",
+              "acceptance_criteria", "public_api", "out_of_scope",
+              "delivery_shape_reason")},
+            ensure_ascii=False,
+        )
+        return bool(cls._NETWORK_REQUIREMENT_RE.search(blob))
+
     def _analysis_policies(self, spec: Dict[str, Any]) -> Dict[str, Any]:
         """按交付形态调整审查策略（docs/15 补丁 1 / 3 / 4 / 5）。
 
         ``delivery_shape != backend_only`` 时：
         - ``network_import`` 降为 info：HTTP 服务 import http/socket 是需求本身，不是高危外连；
         - 开启 Web 服务生命周期与前端产物规则，补齐这两类此前完全空白的静态证据。
+        ``backend_only`` 但契约明确要求网络服务（服务器/客户端/协议/socket/tcp 等）时同样
+        把 ``network_import`` 降为 info（只是可见性保留，不计阻塞）。
 
         豁免与新增都只覆盖上表这些规则，``eval_usage`` / ``sandbox_command_bypass`` 等不动。
         backend_only（默认）任务会把上表这些键从 severity_map **剔除**：sandbox 以「规则键是否在
@@ -155,8 +181,10 @@ class ReviewerAgent(BaseAgent):
         policies = dict(self.role.policies)
         shape, _, _ = resolve_delivery_shape(spec)
         severity_map = dict(policies.get("severity_map") or {})
-        if shape_family(shape) == "full_stack":
+        full_stack = shape_family(shape) == "full_stack"
+        if full_stack or self._network_required_by_requirement(spec):
             severity_map["network_import"] = "info"
+        if full_stack:
             for rule, default in self._WEB_ONLY_SEVERITY.items():
                 severity_map.setdefault(rule, default)   # role YAML 已声明时以其为准
         else:
@@ -260,16 +288,22 @@ class ReviewerAgent(BaseAgent):
         还是配置被人改过——这两者的处置方式完全不同。
         """
         shape, source, _ = resolve_delivery_shape(spec)
-        if shape_family(shape) != "full_stack":
+        full_stack = shape_family(shape) == "full_stack"
+        network_required = self._network_required_by_requirement(spec)
+        if not full_stack and not network_required:
             return
         relaxed = [item for item in findings if item.get("rule") == "network_import"]
+        reason = "full_stack" if full_stack else "requirement_requires_network"
+        note = ("前后端交付形态下 HTTP 依赖属需求本身，已降为提示级，不计入 blocking"
+                if full_stack else
+                "需求契约明确要求网络服务/协议，socket 等网络依赖属需求本身，已降为提示级，不计入 blocking")
         self.ctx.events.emit(
             "network_finding_relaxed", agent=self.role_id, node=task.node_id,
             iteration=task.iteration,
             payload={"delivery_shape": shape, "delivery_shape_source": source,
+                     "reason": reason,
                      "rule": "network_import", "from": "major", "to": "info",
-                     "count": len(relaxed),
-                     "note": "前后端交付形态下 HTTP 依赖属需求本身，已降为提示级，不计入 blocking"},
+                     "count": len(relaxed), "note": note},
         )
 
     def _web_asset_findings(self, manifest: Dict[str, Any], policies: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -478,7 +512,11 @@ class ReviewerAgent(BaseAgent):
             self._apply_signoff(task, data, result)
             return
         if task.node_id == "review":
+            data = self._normalize_review_payload(data)
             data = self._recompute_blocking(task, data, perception, context)
+            if str(data.get("verdict") or "") not in ("pass", "reject"):
+                data["verdict"] = ("pass" if int(data.get("blocking", 0) or 0) == 0
+                                   and data.get("llm_verdict") == "pass" else "reject")
         verdict = str(data.get("verdict", "reject"))
         artifact_name = "review_report" if task.node_id == "review" else "design_review"
         self.publish(
@@ -526,6 +564,41 @@ class ReviewerAgent(BaseAgent):
         if task.node_id == "review" and model_verdict == "pass" and verdict != "pass":
             return f"【框架复核否决】{framework_note}；模型摘要：{summary}"
         return summary + f"（框架重算：{framework_note}）"
+
+    @staticmethod
+    def _normalize_review_payload(data: Any) -> Dict[str, Any]:
+        """把模型偶发的包裹式/别名式审查输出拉平到 review_report 契约字段。
+
+        r6l review#4 实测模型输出 ``{"review_report": {"decision": "pass", ...}}``
+        而非顶层 ``verdict``：publish 结构校验失败（缺字段 verdict）把一次审查变成
+        节点错误并回退，白耗一次回退预算。这里只做字段名归一，不改变模型结论。
+        """
+        if not isinstance(data, dict):
+            return {}
+        payload = dict(data)
+        nested = payload.get("review_report")
+        if not str(payload.get("verdict") or "").strip() and isinstance(nested, dict):
+            merged = {key: value for key, value in payload.items() if key != "review_report"}
+            merged.update(nested)
+            payload = merged
+        if not str(payload.get("verdict") or "").strip():
+            decision = str(payload.get("decision") or payload.get("status") or "").strip().lower()
+            if decision in {"pass", "passed", "approve", "approved", "accept", "accepted", "ok"}:
+                payload["verdict"] = "pass"
+            elif decision in {"reject", "rejected", "fail", "failed", "deny", "denied"}:
+                payload["verdict"] = "reject"
+        summary = payload.get("summary")
+        if isinstance(summary, dict) and not summary.get("summary"):
+            payload["summary"] = str(summary.get("review_conclusion")
+                                      or summary.get("conclusion")
+                                      or summary.get("status") or "")
+        elif not str(summary or "").strip() and payload.get("review_conclusion"):
+            payload["summary"] = str(payload.get("review_conclusion"))
+        if "blocking" not in payload and "blocking_count" in payload:
+            payload["blocking"] = payload.get("blocking_count")
+        if not isinstance(payload.get("findings"), list):
+            payload["findings"] = []
+        return payload
 
     # ---------------------------------------------------------------- 功能点映射审计
     def _read_code_text(self, relative: str) -> Optional[str]:
@@ -733,6 +806,7 @@ class ReviewerAgent(BaseAgent):
         findings: List[Dict[str, Any]] = []
         invalid: List[Dict[str, str]] = []
         valid = 0
+        normalized: Dict[str, str] = {}
 
         def add(rule: str, fp_id: str, file: str, message: str) -> None:
             findings.append({
@@ -764,7 +838,8 @@ class ReviewerAgent(BaseAgent):
                 continue
             if file not in manifest_files:
                 add("fp_mapping_file_not_in_manifest", fp_id, file,
-                    f"功能点 {fp_id} 映射的文件 {file} 不在交付清单中")
+                    f"功能点 {fp_id} 映射的文件 {file} 不在交付清单中；"
+                    "禁止映射到 tests/ 下的测试文件，请映射到真实交付的实现/文档生成函数")
                 continue
             if not file.endswith(".py"):
                 add("fp_mapping_symbol_unverifiable", fp_id, file,
@@ -773,7 +848,9 @@ class ReviewerAgent(BaseAgent):
             source = self._read_code_text(file)
             if source is None:
                 add("fp_mapping_file_missing", fp_id, file,
-                    f"功能点 {fp_id} 映射的文件 {file} 在沙箱中不存在或不可读")
+                    f"功能点 {fp_id} 映射的文件 {file} 在沙箱中不存在或不可读；"
+                    "禁止映射到 tests/ 下的冻结测试文件（测试冻结会覆盖/还原），"
+                    "文档/验收类功能点请映射到包内真实存在的文档生成或验收函数")
                 continue
             try:
                 tree = ast.parse(source)
@@ -781,15 +858,32 @@ class ReviewerAgent(BaseAgent):
                 add("fp_mapping_file_unparsable", fp_id, file,
                     f"功能点 {fp_id} 映射的文件 {file} 无法解析：{exc}")
                 continue
-            if symbol not in _defined_symbols(tree):
-                add("fp_mapping_symbol_missing", fp_id, file,
-                    f"功能点 {fp_id} 映射的符号 {symbol} 未在 {file} 中定义")
-                continue
+            defined = _defined_symbols(tree)
+            resolved = symbol
+            if symbol not in defined:
+                # 类方法允许写裸方法名：开发者常写 client.py::create_group（实际定义是
+                # MailClient.create_group）。只要该方法名在该文件内唯一，就解析到
+                # Class.method 再继续核验，避免把可接受的映射误判成 critical 阻塞
+                # （docs/61 r6h 实测 review#1 因此整轮回退）。
+                matches = sorted(name for name in defined
+                                 if name.endswith("." + symbol))
+                if len(matches) == 1:
+                    resolved = matches[0]
+                else:
+                    add("fp_mapping_symbol_missing", fp_id, file,
+                        f"功能点 {fp_id} 映射的符号 {symbol} 未在 {file} 中定义；"
+                        "若该功能点交付物是文档/验收脚本，请在包内实现对应函数"
+                        "（如 pkg/report.py::generate_protocol_doc）并映射到它，"
+                        "不要映射 tests/ 冻结测试里的方法名")
+                    continue
+            if resolved != symbol:
+                normalized[fp_id] = resolved
             if tests_ok:
-                covered = self._covered_by_tests(tests, self._export_modules(file, symbol.split(".")[0]), symbol)
+                covered = self._covered_by_tests(
+                    tests, self._export_modules(file, resolved.split(".")[0]), resolved)
                 if not covered and fp_id not in attested_fps:
                     add("fp_mapping_not_covered_by_passing_test", fp_id, file,
-                        f"功能点 {fp_id} 的符号 {symbol} 未被任何通过的冻结测试 import/使用，"
+                        f"功能点 {fp_id} 的符号 {resolved} 未被任何通过的冻结测试 import/使用，"
                         "且该功能点没有通过用例绑定")
                     continue
             valid += 1
@@ -799,6 +893,7 @@ class ReviewerAgent(BaseAgent):
             "total": len(fps),
             "valid": valid,
             "invalid": invalid,
+            "normalized": normalized,
             "test_evidence": {
                 "passed": tests_ok,
                 "source": FROZEN_DIR if tests else "",

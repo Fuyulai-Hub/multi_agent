@@ -529,6 +529,43 @@ class ReviewerBlockingRecomputeTests(unittest.TestCase):
         self.assertEqual(result["blocking"], 1)
         self.assertEqual(result["blocking_items"][0]["rule"], "fp_mapping_symbol_missing")
 
+    def test_bare_method_name_resolves_to_unique_class_method(self):
+        """类方法写裸方法名可解析到唯一 Class.method（docs/61 r6h 实测 review#1）。
+
+        developer 常写 ``client.py::create_group``（实际定义 ``MailClient.create_group``）；
+        只要该方法名在该文件内唯一，就不该判成 critical「符号未定义」阻塞整轮回退。
+        """
+        (self.code_root / "pkg" / "svc.py").write_text(
+            '"""服务模块。"""\n\n\nclass Service:\n    """服务。"""\n\n'
+            '    def create_group(self, name):\n        """建群。"""\n        return name\n',
+            encoding="utf-8")
+        frozen = self.run_dir / "frozen_tests" / "tests" / "test_svc.py"
+        frozen.write_text(
+            '"""冻结测试：核验方法。"""\nimport unittest\n\nfrom pkg.svc import Service\n\n\n'
+            "class TestSvc(unittest.TestCase):\n"
+            "    def test_group(self):\n"
+            "        self.assertEqual(Service().create_group('team'), 'team')\n",
+            encoding="utf-8")
+        self.perception.found["code_manifest"]["files"].append("pkg/svc.py")
+        result = self._mapping("pkg/svc.py::create_group")
+        self.assertEqual(result["blocking"], 0, result["blocking_items"])
+        self.assertEqual(result["mapping_audit"]["valid"], 1)
+        self.assertEqual(result["mapping_audit"]["normalized"],
+                         {"FP-01": "Service.create_group"})
+
+    def test_ambiguous_bare_method_name_stays_blocking(self):
+        """多个类同名方法无法唯一定位时仍判缺失，不放宽成任取其一。"""
+        (self.code_root / "pkg" / "dup.py").write_text(
+            '"""重复方法名模块。"""\n\n\nclass A:\n    """A。"""\n\n'
+            '    def send(self):\n        """发。"""\n        return 1\n\n\n'
+            'class B:\n    """B。"""\n\n'
+            '    def send(self):\n        """发。"""\n        return 2\n',
+            encoding="utf-8")
+        self.perception.found["code_manifest"]["files"].append("pkg/dup.py")
+        result = self._mapping("pkg/dup.py::send")
+        self.assertEqual(result["blocking"], 1)
+        self.assertEqual(result["blocking_items"][0]["rule"], "fp_mapping_symbol_missing")
+
     def test_module_level_all_assignment_is_valid_symbol(self):
         """模块级赋值（__all__）是合法映射符号：误报 critical 会让开发者无路可修（回退死锁）。"""
         frozen = self.run_dir / "frozen_tests" / "tests" / "test_all_export.py"
@@ -580,6 +617,37 @@ class ReviewerBlockingRecomputeTests(unittest.TestCase):
         self.assertIn("review_without_passing_tests", rules)
         self.assertEqual(result["mapping_audit"]["test_evidence"]["passed"], False)
         self.assertEqual(result["verdict"], "reject")
+
+
+class ReviewerPayloadNormalizationTests(unittest.TestCase):
+    """r6l review#4 实测：模型输出包裹在 review_report 键下且用 decision 代替 verdict。"""
+
+    def test_nested_review_report_payload_is_unwrapped(self):
+        data = ReviewerAgent._normalize_review_payload({
+            "node": "review", "role": "Reviewer Agent", "iteration": 4,
+            "review_report": {
+                "decision": "pass", "blocking": 0, "findings": [],
+                "code_hash": "",
+            },
+            "summary": {"status": "passed", "blocking_count": 0,
+                        "review_conclusion": "审查通过"},
+            "recommendations": [],
+        })
+        self.assertEqual(data["verdict"], "pass")
+        self.assertEqual(data["blocking"], 0)
+        self.assertEqual(data["findings"], [])
+        self.assertIn("审查通过", data["summary"])
+
+    def test_reject_decision_maps_to_reject_verdict(self):
+        data = ReviewerAgent._normalize_review_payload({
+            "review_report": {"decision": "rejected", "blocking": 2, "findings": [{}]},
+        })
+        self.assertEqual(data["verdict"], "reject")
+        self.assertEqual(data["blocking"], 2)
+
+    def test_missing_verdict_is_left_for_safe_fallback(self):
+        data = ReviewerAgent._normalize_review_payload({"findings": []})
+        self.assertNotIn("verdict", data)
 
 
 class CodeHashScopeTests(unittest.TestCase):

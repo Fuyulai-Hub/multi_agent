@@ -19,7 +19,9 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
+import time
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -465,6 +467,37 @@ class LoadLiveOutputTests(unittest.TestCase):
         self.assertFalse(server.load_live_output(self.workspace, "r1")["run_finished"])
         (self.run_dir / "run_summary.json").write_text("{}", encoding="utf-8")
         self.assertTrue(server.load_live_output(self.workspace, "r1")["run_finished"])
+
+    def test_stale_events_with_recent_live_stream_is_not_finished(self):
+        """docs/61 r6o：隐藏套件生成 12+ 分钟无事件，live 流仍在写 → 不能判已完成。"""
+        events = self.run_dir / "events.jsonl"
+        events.write_text('{"type": "node_start"}\n', encoding="utf-8")
+        old = time.time() - 700
+        os.utime(events, (old, old))
+        self._write({"type": "start", "call_id": 1},
+                    {"type": "delta", "call_id": 1, "kind": "output", "text": "x"})
+        self.assertFalse(server.run_finished(self.run_dir, "r1"))
+
+    def test_active_live_stream_keeps_run_alive_when_files_stale(self):
+        """live 文件也超过 600s 未更新，但最后一条记录是未收尾的调用 → 仍在运行。"""
+        events = self.run_dir / "events.jsonl"
+        events.write_text('{"type": "node_start"}\n', encoding="utf-8")
+        self._write({"type": "start", "call_id": 1},
+                    {"type": "delta", "call_id": 1, "kind": "output", "text": "x"})
+        old = time.time() - 700
+        os.utime(events, (old, old))
+        os.utime(self.run_dir / "llm_live.jsonl", (old, old))
+        self.assertFalse(server.run_finished(self.run_dir, "r1"))
+
+    def test_finished_live_stream_and_stale_events_counts_as_finished(self):
+        events = self.run_dir / "events.jsonl"
+        events.write_text('{"type": "node_start"}\n', encoding="utf-8")
+        self._write({"type": "start", "call_id": 1},
+                    {"type": "end", "call_id": 1, "status": "ok"})
+        old = time.time() - 700
+        os.utime(events, (old, old))
+        os.utime(self.run_dir / "llm_live.jsonl", (old, old))
+        self.assertTrue(server.run_finished(self.run_dir, "r1"))
 
     def test_error_log_also_counts_as_finished(self):
         self._write({"type": "start", "call_id": 1})
