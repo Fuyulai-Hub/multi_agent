@@ -32,6 +32,7 @@ from ..testaudit import (
     build_audit_prompt,
     build_repair_prompt,
     extract_test_methods,
+    failure_signature,
     merge_cases_by_method,
     normalize_issues,
     normalize_verdicts,
@@ -969,8 +970,16 @@ class ProductAgent(BaseAgent):
                 payload={"reason": "hidden_meta_untrusted"})
             return out
         arbitrations = dict(meta.get("arbitrations") or {})
-        pending = [item for item in failures
-                   if str(item.get("test")).rsplit(".", 1)[-1] not in arbitrations]
+        symptoms: Dict[str, str] = {}
+        pending = []
+        for item in failures:
+            bare = str(item.get("test")).rsplit(".", 1)[-1]
+            symptom = failure_signature(item.get("message"))
+            symptoms[bare] = symptom
+            prior = arbitrations.get(bare)
+            if isinstance(prior, dict) and str(prior.get("symptom") or "") == symptom:
+                continue
+            pending.append(item)
         if not pending:
             return out
         max_calls = int(cfg.get("max_calls", 4) or 4)
@@ -1016,7 +1025,9 @@ class ProductAgent(BaseAgent):
             return out
         verdicts = normalize_verdicts(generation.data, pending)
         updates = {
-            ref.rsplit(".", 1)[-1]: dict(info, iteration=iteration)
+            ref.rsplit(".", 1)[-1]: dict(
+                info, iteration=iteration,
+                symptom=symptoms.get(ref.rsplit(".", 1)[-1], ""))
             for ref, info in verdicts.items()
         }
         record_hidden_arbitrations(config=self.ctx.config, run_id=run_id, updates=updates)
@@ -1024,6 +1035,20 @@ class ProductAgent(BaseAgent):
                         if info.get("verdict") == "test_defect"]
         impl_defects = [ref for ref, info in verdicts.items()
                         if info.get("verdict") != "test_defect"]
+
+        def _revert_test_defect_verdicts() -> None:
+            """修订被拒/失败时撤回本次 test_defect 结论（docs/63 F-32）。"""
+            if not test_defects:
+                return
+            revert = {}
+            for ref in test_defects:
+                bare = ref.rsplit(".", 1)[-1]
+                revert[bare] = arbitrations.get(bare)   # 原值或 None（删除）
+            try:
+                record_hidden_arbitrations(
+                    config=self.ctx.config, run_id=run_id, updates=revert)
+            except Exception:  # noqa: BLE001 - 撤回失败不拖垮门禁
+                pass
         out.update({"verdicts": verdicts, "test_defects": test_defects,
                     "impl_defects": impl_defects})
         self.ctx.events.emit(
@@ -1052,6 +1077,7 @@ class ProductAgent(BaseAgent):
             filename=f"{node_id}_hidden_amendment_iter{iteration:02d}.md",
         )
         if amendment_gen is None:
+            _revert_test_defect_verdicts()
             return out
         new_data = amendment_gen.data if isinstance(amendment_gen.data, dict) else {}
         new_files = new_data.get("files")
@@ -1068,6 +1094,7 @@ class ProductAgent(BaseAgent):
                 "hidden_suite_amendment_rejected", agent=self.role_id, node=node_id,
                 iteration=iteration, severity="warning",
                 payload={"errors": errors[:10], "cases": test_defects})
+            _revert_test_defect_verdicts()
             return out
         old_content_map = {item["path"]: str(item.get("content") or "") for item in files}
         new_content_map = {
@@ -1079,6 +1106,7 @@ class ProductAgent(BaseAgent):
                 "hidden_suite_amendment_rejected", agent=self.role_id, node=node_id,
                 iteration=iteration, severity="warning",
                 payload={"errors": ["no_change"], "cases": test_defects})
+            _revert_test_defect_verdicts()
             return out
         old_digest = str(manifest.get("digest") or "")
         old_failed = sorted(str(item.get("test") or "") for item in failures)
@@ -1090,24 +1118,34 @@ class ProductAgent(BaseAgent):
             "old_digest": old_digest,
             "old_failed": old_failed,
         }
+        # 修订生效后给被改方法的仲裁条目清空 symptom（docs/63 F-33）：修订后的隐藏用例若
+        # 仍以相同症状失败，下一轮应能再次仲裁/修订，而不是被「同症状已仲裁过」永久挡掉。
+        rearmed = {}
+        for ref in test_defects:
+            bare = ref.rsplit(".", 1)[-1]
+            entry = dict(updates.get(bare) or {})
+            entry["symptom"] = ""
+            rearmed[bare] = entry
         try:
             new_artifact = rewrite_hidden_suite(
                 config=self.ctx.config, run_dir=self.ctx.run_dir, sandbox=sandbox,
                 run_id=run_id, spec=spec, contract_hash=contract_hash,
                 data={"files": new_files, "cases": new_cases},
                 iteration=iteration, package=package, amendment=amendment,
-                arbitrations={},
+                arbitrations=rearmed,
             )
         except HiddenSuiteError as exc:
             self.ctx.events.emit(
                 "hidden_suite_amendment_rejected", agent=self.role_id, node=node_id,
                 iteration=iteration, severity="error",
                 payload={"errors": [str(exc)[:300]], "cases": test_defects})
+            _revert_test_defect_verdicts()
             return out
         out.update({
             "amended": True, "artifact": new_artifact,
             "old_data": {"files": files, "cases": old_cases},
             "old_failed": old_failed, "old_digest": old_digest,
+            "target_methods": list(target_methods),
         })
         self.ctx.events.emit(
             "hidden_suite_amended", agent=self.role_id, node=node_id,
@@ -1122,9 +1160,14 @@ class ProductAgent(BaseAgent):
 
     def restore_hidden_suite(
         self, *, node_id: str, iteration: int, snapshot: Dict[str, Any],
-        old_data: Dict[str, Any], rationale: str = "",
+        old_data: Dict[str, Any], rationale: str = "", target_methods: Optional[List[str]] = None,
     ) -> Optional[Dict[str, Any]]:
-        """回滚一次隐藏套件修订（修订后出现新破坏时由验收门禁调用）。"""
+        """回滚一次隐藏套件修订（修订后出现新破坏时由验收门禁调用）。
+
+        回滚时清掉被回滚方法的仲裁结论：修订已作废、旧用例重新冻结，若仲裁仍记
+        ``test_defect``，下一轮 ``pending`` 为空不会再仲裁，旧断言就被当成最终事实
+        （与可见套件回滚同一问题，labslot-spa-09 实测）。
+        """
         spec = snapshot.get("requirement_spec") if isinstance(
             snapshot.get("requirement_spec"), dict) else {}
         artifact = snapshot.get("hidden_suite") if isinstance(
@@ -1148,6 +1191,7 @@ class ProductAgent(BaseAgent):
                     "old_digest": old_digest,
                 },
                 arbitrations={},
+                drop_arbitrations=list(target_methods or []),
             )
         except HiddenSuiteError as exc:
             self.ctx.events.emit(

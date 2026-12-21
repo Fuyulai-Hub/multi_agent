@@ -138,7 +138,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     registry = build_registry(config, _resolve_config_dir(args.config))
     summary = leader.run(args.requirement, as_text=args.text, run_id=args.run_id,
                          images=args.image or None, registry=registry,
-                         base=getattr(args, "base", None))
+                         base=getattr(args, "base", None),
+                         resume=bool(getattr(args, "resume", False)))
     print(json.dumps({
         "run_id": summary.run_id,
         "verdict": summary.verdict,
@@ -607,6 +608,8 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--base", default=None,
                        help="存量仓库基线目录（brownfield：在已有代码上增量修改，而非从零生成）")
     run_p.add_argument("--run-id", default=None, help="指定运行 ID")
+    run_p.add_argument("--resume", action="store_true",
+                       help="从已有运行的 checkpoint.json / graph.sqlite 断点续跑（需配合 --run-id）")
     run_p.add_argument("--image", action="append", default=[],
                        help="需求附图（可重复；后缀限 png/jpg/jpeg/webp/gif，单张 ≤5MB）")
     run_p.add_argument("--api-key", default=None, help="覆盖 API Key（等价环境变量 OPENAI_API_KEY，优先级更高）")

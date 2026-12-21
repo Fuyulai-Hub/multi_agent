@@ -769,6 +769,12 @@ class Leader:
                     run_state=ctx.run_state, project_docs_text=prompts.project_docs_text,
                     started_at=started.isoformat(timespec="seconds"),
                 )
+            # 续跑口径：run_summary 的 steps/rollbacks 保持「整次运行累计」（与检查点
+            # 一致，不回退既有测试），同时把「本次续跑段」的增量单独记进 metrics，
+            # 避免续跑后把跨段累计误读成单段步数（docs/63 §6 第 3 条）。
+            resume_base_steps = steps if resume_state is not None else 0
+            resume_base_rollbacks = int(ctx.run_state.get("rollbacks") or 0) \
+                if resume_state is not None else 0
             max_steps = min(int(flow.max_steps), int(self.config.runtime.get("max_steps", flow.max_steps)))
             max_total_rollbacks = int(collaboration.guards.get("max_total_rollbacks", 8))
 
@@ -901,6 +907,15 @@ class Leader:
             "promoted": len(promoted),
             "canceled": canceled,     # 手动终止的运行只写 run_summary，不落知识库指标
         }
+        if resume_state is not None:
+            # 续跑段增量：steps/rollbacks 顶层仍是整次运行累计（与检查点同口径），
+            # 本段新增的步数/回退单独留痕，报告与排障能区分两段（docs/63 §6 第 3 条）。
+            metrics["resumed"] = True
+            metrics["resumed_from"] = str(resume_state.get("next_node") or "")
+            metrics["resumed_base_steps"] = resume_base_steps
+            metrics["segment_steps"] = max(0, steps - resume_base_steps)
+            metrics["segment_rollbacks"] = max(
+                0, int(ctx.run_state["rollbacks"]) - resume_base_rollbacks)
         baseline_info = blackboard.get("baseline") or {}
         if isinstance(baseline_info, dict) and baseline_info.get("applicable"):
             baseline_reg = blackboard.get("baseline_regression") or {}
@@ -1217,7 +1232,8 @@ class Leader:
                             restored = revert(
                                 node_id=node.id, iteration=task.iteration, snapshot=snapshot,
                                 old_data=amend_outcome.get("old_data") or {},
-                                rationale="修订后出现新失败：" + ", ".join(newly_failed[:5]))
+                                rationale="修订后出现新失败：" + ", ".join(newly_failed[:5]),
+                                target_methods=list(amend_outcome.get("target_methods") or []))
                         except Exception:  # noqa: BLE001 - 回滚失败保留修订版，不打断门禁
                             restored = None
                     if isinstance(restored, dict):
@@ -1672,6 +1688,11 @@ class Leader:
         60 秒差断言成 3600、主记录断言违反 FP-04 升序规则、反例用例表头缺必需列）。
         这类失败换实现是修不好的，继续回退只会烧预算；这里把「同一用例连续两轮失败」
         标出来，让报告能区分「实现缺陷」与「疑用例缺陷」。
+
+        已被仲裁明确判为 ``impl_defect`` 的用例不算「疑用例缺陷」：labslot-spa-09
+        实测 ``test_exception_dispatch_unknown_path_and_method`` 被仲裁确认是实现缺陷
+        （漏定义 do_PUT 导致 501≠405），门禁却把它标成「疑与冻结契约冲突」并写进
+        验收原因，误导报告归因。
         """
         def _ids(source: Any) -> set:
             items = (source or {}).get("failures") if isinstance(source, dict) else None
@@ -1680,7 +1701,30 @@ class Leader:
 
         previous = _ids(snapshot.get("hidden_test_report") if isinstance(snapshot, dict) else None)
         current = _ids(hidden.get("report"))
-        return sorted(current & previous)
+        suspect = current & previous
+        arbitrations = {}
+        if isinstance(snapshot, dict):
+            artifact = snapshot.get("hidden_suite")
+            if isinstance(artifact, dict) and isinstance(artifact.get("arbitrations"), dict):
+                arbitrations = artifact["arbitrations"]
+            # 仅仲裁未修订时（impl_defect）结论只写进 hidden_meta.json，artifact 里没有；
+            # _merge_hidden_bugs 已把仲裁结论挂到 bug_reports 条目上，这里一并读取。
+            bugs = snapshot.get("bug_reports")
+            if isinstance(bugs, dict):
+                for item in (bugs.get("items") or []):
+                    if not isinstance(item, dict):
+                        continue
+                    ref = str(item.get("test") or "")
+                    arb = item.get("arbitration")
+                    if ref and isinstance(arb, dict) and ref not in arbitrations:
+                        arbitrations[ref] = arb
+        if arbitrations:
+            def _verdict(ref: str) -> str:
+                entry = arbitrations.get(ref) or arbitrations.get(ref.rsplit(".", 1)[-1])
+                return str((entry or {}).get("verdict") or "") if isinstance(entry, dict) else ""
+
+            suspect = {ref for ref in suspect if _verdict(ref) != "impl_defect"}
+        return sorted(suspect)
 
     @staticmethod
     def _hidden_arbitration_view(entry: Any) -> Dict[str, Any]:
@@ -1766,12 +1810,36 @@ class Leader:
                   and prior.get("arbitration") != arbitration):
                 prior["arbitration"] = arbitration
                 changed = True
+            if (prior is not None and prior.get("source") == "hidden"
+                    and prior.get("status") == "open"
+                    and prior.get("symptom") != symptom):
+                # 仍失败的隐藏缺陷必须刷新症状：修复推进后失败点会变化
+                # （labslot-spa-09 实测：症状从「401 != 404」变为「501 != 405」，
+                # 不刷新时研发 optimize 6/7 一直对着旧症状修同一个错误分支）。
+                prior["symptom"] = symptom
+                changed = True
         if hidden.get("passed"):
             for item in items:
                 if item.get("source") == "hidden" and item.get("status") == "open":
                     item.update({"status": "fixed", "fixed_iteration": iteration,
                                  "verified_by": "hidden_gate"})
                     changed = True
+        else:
+            # 部分隐藏用例通过时也要逐条闭环：整份套件未全过 ≠ 已修好的用例仍失败。
+            # labslot-spa-09 实测：隐藏 23/27 → 26/27 后，已修好的 3 条仍记 open，
+            # 研发每轮都拿到「4 个缺陷」重复改同一批代码，改坏可见测试被全量回归回滚。
+            # 只认「本次真的执行过隐藏套件」的结果：执行通道异常（无 report/summary）
+            # 时不能据此把任何缺陷判成已修好。
+            summary = hidden.get("summary") if isinstance(hidden.get("summary"), dict) else {}
+            executed = bool(hidden.get("report")) and int(summary.get("total") or 0) > 0
+            if executed:
+                failing_refs = {str(item.get("test") or "") for item in failures}
+                for item in items:
+                    if (item.get("source") == "hidden" and item.get("status") == "open"
+                            and str(item.get("test") or "") not in failing_refs):
+                        item.update({"status": "fixed", "fixed_iteration": iteration,
+                                     "verified_by": "hidden_gate"})
+                        changed = True
         if not changed:
             return
         open_count = sum(1 for item in items if item.get("status") == "open")
@@ -1909,10 +1977,17 @@ class Leader:
         # 服务，命令取自 test_report.service.command（tester 写入），避免两边起法漂移。
         report = snapshot.get("test_report") if isinstance(snapshot, dict) else None
         service_cmd = list(((report or {}).get("service") or {}).get("command") or [])
-        execution = execute_hidden_suite(
-            sandbox, Path(run_dir), root, manifest, iteration=iteration, tag="hidden",
-            service_cmd=service_cmd or None,
-        )
+        try:
+            execution = execute_hidden_suite(
+                sandbox, Path(run_dir), root, manifest, iteration=iteration, tag="hidden",
+                service_cmd=service_cmd or None,
+            )
+        except Exception as exc:  # noqa: BLE001 - 门禁必须给出明确失败，不能因执行通道异常崩溃
+            # labslot-spa-08 实测：隔离副本目录被上一轮泄漏的服务进程锁住，
+            # copytree 抛 FileExistsError 穿透门禁 → 整轮运行崩溃、run_summary 未落盘。
+            return {"passed": False,
+                    "reasons": reasons + [f"hidden_suite_execution_error:{type(exc).__name__}: {exc}"],
+                    "manifest_digest": str(manifest.get("digest") or "")}
         parsed = execution.result or {}
         spec_fps = [
             str(fp.get("id")) for fp in ((spec or {}).get("function_points") or [])
@@ -2630,6 +2705,38 @@ class Leader:
             if blocking:
                 rules = sorted({str(item.get("rule")) for item in blocking})
                 base += f"；上一轮审查阻塞问题：{('、'.join(rules))}"
+                # 规则名之外必须带上具体位置与说明：labslot-spa-09 实测 implement#3
+                # 只拿到规则名 booking_window_clock_bounds（且 review_report 被压缩到
+                # 只剩规则名统计），看不到「未检查 end_clock >= OPEN_START、未要求同日」
+                # 这条具体缺陷，返工后 review#5 仍以同一原因驳回。
+                details = []
+                for item in blocking[:6]:
+                    rule = str(item.get("rule") or "")
+                    where = str(item.get("file") or "")
+                    line = item.get("line")
+                    if line not in (None, ""):
+                        where += f":{line}"
+                    message = str(item.get("message") or "").replace("\n", " ")[:240]
+                    details.append(f"{rule}（{where or '-'}）{message}")
+                if details:
+                    base += "；阻塞明细：" + "；".join(details)
+            elif str(review.get("verdict") or "") == "reject":
+                # 审查判 reject 但 blocking_items 为空（LLM 发现只记 advisory、不计入
+                # blocking，labslot-spa-09 review#5 实测）：此时仍要把主要发现带给研发。
+                findings = [item for item in (review.get("findings") or [])
+                            if isinstance(item, dict)
+                            and str(item.get("severity") or "") in ("critical", "major")]
+                details = []
+                for item in findings[:6]:
+                    rule = str(item.get("rule") or "")
+                    where = str(item.get("file") or "")
+                    line = item.get("line")
+                    if line not in (None, ""):
+                        where += f":{line}"
+                    message = str(item.get("message") or "").replace("\n", " ")[:240]
+                    details.append(f"{rule}（{where or '-'}）{message}")
+                if details:
+                    base += "；上一轮审查主要发现：" + "；".join(details)
         if node_id == "optimize":
             bugs = ctx.blackboard.get("bug_reports") or {}
             open_items = [item for item in bugs.get("items", []) if item.get("status") == "open"]
@@ -2751,6 +2858,19 @@ class Leader:
             except Exception:  # noqa: BLE001 - 发布失败只影响证据留痕
                 pass
         summary = hidden.get("summary") or {}
+        # 逐条失败明细（docs/63 F-26）：此前 evidence 只有聚合计数，labslot-spa-12 的
+        # 验收报告只能写「仅有聚合原因 hidden_cases_failed:11，未提供逐条隐藏失败明细」，
+        # 读者看不到哪 11 条、失败成什么样。失败消息按 clip_symptom 截断保留。
+        failures = []
+        for item in ((report or {}).get("failures") or [])[:24]:
+            if not isinstance(item, dict):
+                continue
+            failures.append({
+                "test": str(item.get("test") or ""),
+                "fp_id": str(item.get("fp_id") or ""),
+                "category": str(item.get("category") or ""),
+                "message": clip_symptom(item.get("message") or "", limit=400),
+            })
         evidence = {
             "executed": True,
             "passed": bool(hidden.get("passed")),
@@ -2760,6 +2880,7 @@ class Leader:
                 "passed": int(summary.get("passed") or 0),
                 "failed": int(summary.get("failed") or 0),
             },
+            "failures": failures,
             "manifest_digest": str(hidden.get("manifest_digest") or ""),
         }
         try:

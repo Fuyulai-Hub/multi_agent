@@ -6,6 +6,7 @@ import copy
 import json
 import os
 import shutil
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -56,6 +57,26 @@ def install_testkit(sandbox: Any) -> str:
     return TESTKIT_RELATIVE
 
 
+def _remove_tree(target: Path) -> bool:
+    """尽力删除目录；Windows 下目录被占用（如上一轮泄漏的服务进程 cwd 在副本里）
+    时 rmtree(ignore_errors=True) 会静默失败，随后 copytree 抛 FileExistsError
+    （labslot-spa-08 实测：验收阶段整轮崩溃、无 run_summary）。返回是否已清空。"""
+    if not target.exists():
+        return True
+    for attempt in range(3):
+        try:
+            shutil.rmtree(target)
+            return True
+        except OSError:
+            if attempt < 2:
+                time.sleep(0.5 * (attempt + 1))
+    try:
+        shutil.rmtree(target, ignore_errors=True)
+    except OSError:
+        pass
+    return not target.exists()
+
+
 def _isolated_workspace(sandbox: Any, target: Path) -> Any:
     """把交付工作区复制成一份隔离副本，返回指向副本的沙箱视图。
 
@@ -70,9 +91,11 @@ def _isolated_workspace(sandbox: Any, target: Path) -> Any:
     source = Path(getattr(sandbox, "root", "") or "").resolve()
     if not source.is_dir():
         return sandbox
-    if target.exists():
-        shutil.rmtree(target, ignore_errors=True)
     target.parent.mkdir(parents=True, exist_ok=True)
+    if not _remove_tree(target):
+        # 旧副本删不掉（目录被其他进程占用）：不覆盖写入，改用全新副本目录，
+        # 保证本轮仍能执行而不是让整条流水线崩溃。
+        target = target.with_name(f"{target.name}-{os.getpid()}-{int(time.time() * 1000)}")
     shutil.copytree(
         source, target,
         ignore=shutil.ignore_patterns(
@@ -142,6 +165,12 @@ def execute_frozen_suite(
     - ``service_cmd`` 是 full_stack 交付物的启动命令（契约里的 ``ui_service_cmd``
       或按入口文件推导），注入为 ``MAS_SERVICE_CMD`` 由 ``mas_testkit`` 托管起停。
     - stdout/stderr 只作为诊断日志返回，结果只从 ``runner_result.json`` 读取。
+    - 套件在**隔离副本**（``verify_io/iterNN-tag/workspace_copy``）里执行：被测服务
+      运行时会把状态文件写进工作区（如 ``data/labslot.json``），直接改交付树会导致
+      每轮 ``code_hash`` 漂移、测试数据跨轮累积（labslot-spa-11 实测：bookings 从
+      69 涨到 148，bob 的预约 22 条超出默认分页 10，``join_waitlist_promotion`` 在
+      代码完全未变时偶发失败、optimize 的修复被全量回归误判「新破坏」回滚）。与隐藏
+      套件同一隔离口径：原交付树一个字节都不改。
     """
     io_dir = Path(run_dir) / "verify_io" / f"iter{int(iteration):02d}-{tag}"
     io_dir.mkdir(parents=True, exist_ok=True)
@@ -158,8 +187,13 @@ def execute_frozen_suite(
     progress_path = io_dir / "runner_progress.jsonl"
     progress_path.write_text("", encoding="utf-8")
 
+    # 原沙箱仍安装 runner/testkit（框架工具，供其它通道使用），实际执行在隔离副本里。
     install_runner(sandbox)
     install_testkit(sandbox)
+    iso_root = io_dir / "workspace_copy"
+    run_sandbox = _isolated_workspace(sandbox, iso_root)
+    install_runner(run_sandbox)
+    install_testkit(run_sandbox)
     container = str(getattr(sandbox, "backend", "local") or "local") == "container"
     if container:
         manifest_arg = f"{CONTAINER_EVIDENCE_DIR}/test_manifest.json"
@@ -172,25 +206,25 @@ def execute_frozen_suite(
         manifest_arg = str(manifest_path.resolve())
         out_arg = str(result_path.resolve())
         progress_arg = str(progress_path.resolve())
-        root_arg = str(Path(sandbox.root).resolve())
+        root_arg = str(Path(run_sandbox.root).resolve())
         mounts = None
         service_log = str((io_dir / "service.log").resolve())
 
     cmd = [
-        sandbox.python, RUNNER_RELATIVE,
+        run_sandbox.python, RUNNER_RELATIVE,
         "--manifest", manifest_arg,
         "--root", root_arg,
         "--out", out_arg,
         "--progress", progress_arg,
     ]
-    case_timeout = _test_case_timeout(sandbox)
+    case_timeout = _test_case_timeout(run_sandbox)
     if case_timeout > 0:
         cmd += ["--case-timeout", str(int(case_timeout))]
     if only:
         cmd += ["--only", str(only)]
-    exec_result = sandbox.run(
+    exec_result = run_sandbox.run(
         cmd,
-        env_extra=_suite_env(sandbox, service_cmd, service_log),
+        env_extra=_suite_env(run_sandbox, service_cmd, service_log),
         extra_mounts=mounts,
     )
 

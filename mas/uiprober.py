@@ -53,6 +53,8 @@ class UiProber:
         self.server_name = str(probe_cfg.get("server", ""))
         self.timeout = int(probe_cfg.get("timeout", 300))
         self.console_tool = str(probe_cfg.get("console_tool", "browser_console_messages"))
+        #: 被测服务的工作目录（隔离副本）；None 时退回沙箱根（仅直接调用 _spawn_service 的单测）
+        self._workspace_root: Optional[Path] = None
 
     # ---------------------------------------------------------------- 入口
     def collect(self, *, service_cmd: List[str], checks: List[Dict[str, Any]],
@@ -86,6 +88,7 @@ class UiProber:
         proc: Optional[subprocess.Popen] = None
         client = None
         try:
+            self._prepare_workspace()
             proc = self._spawn_service(service_cmd)
             base_url = self._await_port(proc, startup_timeout)
             # _await_port 的内部读线程在返回后继续排空 stdout（dev server 每个请求都写日志，
@@ -173,13 +176,32 @@ class UiProber:
             evidence["error"] = (evidence["error"] + "; probe 证据落盘失败").lstrip("; ")
 
     # ---------------------------------------------------------------- 服务生命周期
+    def _prepare_workspace(self) -> Path:
+        """把交付工作区复制成隔离副本并返回其根目录（docs/63 F-25）。
+
+        labslot-spa-12 实测：UI 探针直接以交付树为 cwd 启动服务，被测服务把
+        ``data/labslot.json`` 写进交付树——该文件计入 ``code_hash``，导致 test_report
+        的 attestation 与后续快照/门禁的 code_hash 漂移；更糟的是首次探针写入的是
+        iter01 的旧种子数据（display_name=系统管理员），后续每轮隐藏/可见套件在
+        隔离副本里继承这份陈旧数据，即使 ``seed_data()`` 已改成 Admin/Tech，
+        登录用例仍断言失败。与可见/隐藏套件同一隔离口径：探针只在副本里跑。
+        """
+        from .verify.exec import _isolated_workspace
+
+        iso_root = self.run_dir / "verify_io" / "ui-probe" / "workspace_copy"
+        clone = _isolated_workspace(self.sandbox, iso_root)
+        root = Path(getattr(clone, "root", "") or getattr(self.sandbox, "root", "."))
+        self._workspace_root = root
+        return root
+
     def _spawn_service(self, service_cmd: List[str]) -> subprocess.Popen:
         """白名单校验 → 子进程启动（端口回读由 _await_port 负责）。"""
         cmd = [str(part) for part in service_cmd]
         self.sandbox._check_command(cmd)          # 复用沙箱命令白名单（含 shell 硬拒）
         env = self.sandbox._build_env(None)       # 复用沙箱环境脱敏（剔除 KEY/TOKEN 等）
+        cwd = self._workspace_root or getattr(self.sandbox, "root", ".")
         return subprocess.Popen(
-            cmd, cwd=str(self.sandbox.root), env=env,
+            cmd, cwd=str(cwd), env=env,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, encoding="utf-8", errors="replace",
         )

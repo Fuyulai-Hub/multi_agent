@@ -14,7 +14,8 @@
    ``test_ids`` 与 fp_id 元数据，runner 只执行清单内的用例。
 3. **确定性反作弊**：执行前后测试文件 hash 必须一致；用例 id 不得重复；
    ``fp_id`` 必须属于需求功能点；分类必须合法；测试文件里必须至少有一条断言；
-   exit code 与失败数必须一致。
+   且 manifest 中每个 test_id 对应的方法都必须直接断言或调用同文件内含断言的
+   helper；exit code 与失败数必须一致。
 4. **签名**：manifest 与 attestation 都用 HMAC-SHA256 签名（密钥取
    ``MAS_VERIFIER_SECRET``；dev 未配置时由 ``bind_run_secret()`` 在 run 目录生成
    并持久化随机密钥，重启后可继续验签），artifact 被改动可检出。
@@ -465,6 +466,22 @@ class TestVerifier:
                     "测试套件元数据与方法不一致（每个 test_* 方法都需要 fp_id 非空、"
                     "category 合法的 cases 元数据）: " + ", ".join(bad[:8])
                     + (f" 等 {len(bad)} 项" if len(bad) > 8 else ""))
+        assertion_paths = suite_paths if suite_paths is not None else sorted(hashes)
+        assertion_files = [
+            {
+                "path": relative,
+                "content": (self.sandbox_root / relative).read_text(encoding="utf-8"),
+            }
+            for relative in assertion_paths
+            if relative.endswith(".py")
+        ]
+        assertionless = self._assertionless_test_methods(assertion_files, test_ids)
+        if assertionless:
+            raise VerificationError(
+                "冻结测试方法缺少断言（必须直接断言或调用同文件内含断言的 helper）: "
+                + ", ".join(assertionless[:8])
+                + (f" 等 {len(assertionless)} 项" if len(assertionless) > 8 else "")
+            )
         payload = {
             "version": 2,
             "test_file": test_file,
@@ -665,6 +682,13 @@ class TestVerifier:
             unexpected_discovered = [str(item) for item in (parsed.get("unexpected_test_ids") or [])]
             if unexpected_discovered:
                 reasons.append("unexpected_test_ids:" + ",".join(unexpected_discovered[:5]))
+        assertionless = self._assertionless_test_methods(
+            self._frozen_file_items(manifest), manifest_ids
+        )
+        if assertionless:
+            reasons.append(
+                "cases_without_assertions:" + ",".join(assertionless[:5])
+            )
 
         total = len(cases)
         failed = sum(1 for case in cases if case["status"] != "passed")
@@ -1066,6 +1090,42 @@ class TestVerifier:
                     if node.func.attr.startswith("assert") or node.func.attr in {"raises", "fail"}:
                         count += 1
         return count
+
+    def _frozen_file_items(self, manifest: Dict[str, Any]) -> List[Dict[str, str]]:
+        allowed = {
+            str(item).replace("\\", "/")
+            for item in (manifest.get("suite_files") or manifest.get("files") or [])
+            if str(item)
+        }
+        items: List[Dict[str, str]] = []
+        for path in sorted(self.frozen_dir.rglob("*.py")):
+            if "__pycache__" in path.parts:
+                continue
+            relative = path.relative_to(self.frozen_dir).as_posix()
+            if relative not in allowed:
+                continue
+            try:
+                content = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            items.append({"path": relative, "content": content})
+        return items
+
+    @staticmethod
+    def _assertionless_test_methods(
+        files: Iterable[Dict[str, Any]], test_ids: Iterable[str]
+    ) -> List[str]:
+        """返回没有断言证据的 manifest test_id（复用 testaudit 的 helper 闭包口径）。"""
+        from .testaudit import extract_test_methods
+
+        methods = extract_test_methods(files)
+        missing: List[str] = []
+        for test_id in test_ids:
+            method = str(test_id).rsplit(".", 1)[-1]
+            info = methods.get(method)
+            if not info or not info.get("has_assert"):
+                missing.append(str(test_id))
+        return sorted(dict.fromkeys(missing))
 
     @staticmethod
     def _coverage(cases: List[Dict[str, Any]], fp_total: int) -> Dict[str, Dict[str, Any]]:

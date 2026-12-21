@@ -14,9 +14,10 @@
    ``if __name__ == "__main__"`` 不会执行，测试文件也无法通过 ``--only``
    或自报 summary 改变执行集合。
 
-边界（如实说明）：测试代码与 runner 同进程执行，理论上可以在 import/test
-期间篡改 runner 的内存或结果文件；这里解决的是「执行集合与结果汇总权」，
-不是恶意代码隔离。真正的强隔离需要独立进程 + 父进程侧签名/管道校验。
+边界（如实说明）：runner 在 import 前固定自身实现与 unittest 基线，独立包裹每个
+测试方法核对真实调用/异常，并在执行前后验证框架对象身份；alias monkey-patch 或
+替换 runner 结果类会被判为框架运行期篡改。它仍与不可信代码同进程，不能替代操作系统/
+容器级隔离；高危执行仍需独立执行边界与服务端签名。
 """
 
 from __future__ import annotations
@@ -40,7 +41,104 @@ RUNNER_NAME = "mas.verify.runner"
 RUNNER_VERSION = 1
 _FAILURE_LIMIT = 800
 
+
+def _clip_failure_text(text: str, limit: int = _FAILURE_LIMIT) -> str:
+    """失败摘要保留「头 + 尾」而不是只留头：异常类型与最后一行在尾部。
+
+    labslot-spa-11 实测：``setUpClass`` 抛 ``ServiceError``，其 message 内嵌整段
+    被测服务启动日志的 traceback；只留头部 800 字符会把真正的异常末行
+    （``NameError: name 'store' is not defined``）切掉，研发 optimize 看不到根因。
+    与 ``schemas.clip_symptom`` 同口径：头 1/3 + 尾 2/3，中间标注省略字符数。
+    """
+    value = str(text or "")
+    if limit <= 0 or len(value) <= limit:
+        return value
+    head = max(0, limit // 3)
+    tail = max(0, limit - head - 40)
+    omitted = len(value) - head - tail
+    marker = f"\n…（省略中间 {omitted} 字符）…\n"
+    return value[:head] + marker + (value[-tail:] if tail > 0 else "")
+
 _STATUS_RANK = {"passed": 0, "failed": 1, "error": 2}
+
+
+def _runtime_snapshot() -> Dict[str, Any]:
+    """捕获不可信测试代码 import/运行前的测试框架与 runner 关键对象。"""
+    module = sys.modules[__name__]
+    runner_globals = {
+        name: getattr(module, name)
+        for name in (
+            "_SuiteResult", "_record", "_finalize", "_write_json",
+            "_flatten", "_format_exc", "_module_name", "_module_for",
+            "_fixture_parent", "_clip_failure_text", "_stop_testkit_services",
+            "_load_module", "_runtime_snapshot", "_runtime_integrity_errors",
+            "_STATUS_RANK", "unittest",
+        )
+        if hasattr(module, name)
+    }
+    unittest_module = runner_globals.get("unittest", unittest)
+    module_values = {
+        name: getattr(unittest_module, name)
+        for name in (
+            "TestCase", "TestSuite", "TestResult", "TestLoader", "TestProgram",
+        )
+        if hasattr(unittest_module, name)
+    }
+    classes = [
+        unittest_module.TestCase,
+        unittest_module.TestSuite,
+        unittest_module.TestResult,
+        unittest_module.TestLoader,
+        getattr(getattr(unittest_module, "case", None), "_Outcome", None),
+        getattr(getattr(unittest_module, "suite", None), "_ErrorHolder", None),
+    ]
+    runner_result = runner_globals.get("_SuiteResult")
+    if isinstance(runner_result, type):
+        classes.append(runner_result)
+    class_values = [
+        (cls, {key: value for key, value in vars(cls).items()})
+        for cls in classes
+        if isinstance(cls, type)
+    ]
+    return {
+        "runner_globals": runner_globals,
+        "module_values": module_values,
+        "class_values": class_values,
+        "status_rank": dict(_STATUS_RANK),
+        "unittest_module": unittest_module,
+    }
+
+
+def _runtime_integrity_errors(snapshot: Dict[str, Any]) -> List[str]:
+    """返回测试框架/runner 被交付代码改写后的稳定错误标识。"""
+    errors: List[str] = []
+    module = sys.modules[__name__]
+    unittest_module = snapshot.get("unittest_module", unittest)
+    for name, expected in (snapshot.get("runner_globals") or {}).items():
+        if getattr(module, name, None) is not expected:
+            errors.append(f"framework_runtime_tampered:runner.{name}")
+    for name, expected in (snapshot.get("module_values") or {}).items():
+        if getattr(unittest_module, name, None) is not expected:
+            errors.append(f"framework_runtime_tampered:unittest.{name}")
+    for cls, expected in snapshot.get("class_values") or []:
+        current = vars(cls)
+        for name, value in expected.items():
+            if name not in current or current[name] is not value:
+                errors.append(
+                    f"framework_runtime_tampered:{cls.__module__}.{cls.__name__}.{name}"
+                )
+        for name in set(current) - set(expected):
+            errors.append(
+                f"framework_runtime_tampered:{cls.__module__}.{cls.__name__}.{name}"
+            )
+    current_rank = getattr(module, "_STATUS_RANK", None)
+    try:
+        rank_matches = dict(current_rank) == (snapshot.get("status_rank") or {})
+    except (TypeError, ValueError):
+        rank_matches = False
+    if not rank_matches:
+        errors.append("framework_runtime_tampered:runner._STATUS_RANK")
+    return sorted(dict.fromkeys(errors))
 
 
 class _SuiteResult(unittest.TestResult):
@@ -129,7 +227,7 @@ class _SuiteResult(unittest.TestResult):
                 if filename:
                     location = f"（位置 {filename}:{int(last.lineno or 0)}" + (
                         f": {line}" if line else "") + "）"
-            return (summary + location)[:_FAILURE_LIMIT]
+            return _clip_failure_text(summary + location)
         except Exception:  # noqa: BLE001 - 失败摘要绝不能反向拖垮 runner
             return repr(err)
 
@@ -246,7 +344,7 @@ def _record(
     fp_id = str(meta.get("fp_id") or "")
     if not fp_id and fp_by_class:
         fp_id = str(fp_by_class.get(class_name, ""))
-    message = str(failure or "")[:_FAILURE_LIMIT]
+    message = _clip_failure_text(str(failure or ""))
     return {
         "test_id": test_id,
         "test": method,
@@ -258,6 +356,26 @@ def _record(
         "failure": message,
         "message": message,   # 兼容既有缺陷跟踪/报告字段
     }
+
+
+def _stop_testkit_services() -> int:
+    """回收本进程经 mas_testkit 启动、测试却忘了 stop() 的服务进程。
+
+    隐藏/可见套件里每个用例各自 ``start_service()`` 且不调 ``stop()`` 时，进程退出
+    后服务仍在跑并占住隔离副本目录（Windows），导致下一次门禁执行时 copytree 失败
+    或端口泄漏（labslot-spa-08 实测）。testkit 未安装（非 full_stack 套件）时静默跳过。
+    """
+    try:
+        import mas_testkit  # type: ignore
+    except Exception:  # noqa: BLE001 - 没有 testkit 就不是外部服务套件
+        return 0
+    stopper = getattr(mas_testkit, "stop_all", None)
+    if not callable(stopper):
+        return 0
+    try:
+        return int(stopper() or 0)
+    except Exception:  # noqa: BLE001 - 清理失败不得影响取证结果
+        return 0
 
 
 def _finalize(result: Dict[str, Any], started: float, *, forced: Optional[int] = None) -> Tuple[Dict[str, Any], int]:
@@ -297,6 +415,22 @@ def run_manifest(
       加密 O(n^2) 卡死 → 180s 超时 → 0 用例/0 缺陷 → 反复空转）。
     """
     started = time.perf_counter()
+    # 在 import 任何测试/交付代码之前固定 runner 自己与 unittest 的基线。后续
+    # 取证只调用局部引用；交付代码即使替换 __main__ 全局，也改不到实际实现。
+    record_fn = _record
+    finalize_fn = _finalize
+    write_json_fn = _write_json
+    flatten_fn = _flatten
+    format_exc_fn = _format_exc
+    module_name_fn = _module_name
+    module_for_fn = _module_for
+    fixture_parent_fn = _fixture_parent
+    clip_failure_fn = _clip_failure_text
+    stop_services_fn = _stop_testkit_services
+    suite_result_cls = _SuiteResult
+    integrity_fn = _runtime_integrity_errors
+    load_module_fn = _load_module
+    runtime_snapshot = _runtime_snapshot()
     manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
     if not isinstance(manifest, dict):
         raise ValueError("冻结清单不是 JSON 对象")
@@ -321,15 +455,15 @@ def run_manifest(
     }
     if not all_ids:
         result["error"] = "manifest_has_no_test_ids"
-        return _finalize(result, started, forced=2)
+        return finalize_fn(result, started, forced=2)
     if not selected:
         result["error"] = "no_test_id_matched"
-        return _finalize(result, started, forced=2)
+        return finalize_fn(result, started, forced=2)
 
     root_path = Path(root).resolve()
     if not root_path.is_dir():
         result["error"] = f"sandbox_root_not_found: {root_path}"
-        return _finalize(result, started, forced=2)
+        return finalize_fn(result, started, forced=2)
     os.chdir(root_path)
     if str(root_path) not in sys.path:
         sys.path.insert(0, str(root_path))
@@ -339,17 +473,17 @@ def run_manifest(
     if isinstance(files, dict):
         for relative in files:
             if isinstance(relative, str) and relative.endswith(".py"):
-                module_paths[_module_name(relative)] = root_path / relative
+                module_paths[module_name_fn(relative)] = root_path / relative
     if not module_paths:
         result["error"] = "manifest_has_no_test_files"
-        return _finalize(result, started, forced=2)
+        return finalize_fn(result, started, forced=2)
 
     manifest_set = set(all_ids)
     by_module: Dict[str, List[str]] = {}
     for test_id in selected:
-        name = _module_for(test_id, module_paths)
+        name = module_for_fn(test_id, module_paths)
         if not name:
-            result["cases"].append(_record(
+            result["cases"].append(record_fn(
                 test_id, "error", 0.0,
                 "test module not present in frozen manifest", manifest))
         else:
@@ -365,10 +499,10 @@ def run_manifest(
             module_errors[name] = f"frozen test file missing: {path}"
             continue
         try:
-            module = _load_module(name, path)
-            tests = list(_flatten(loader.loadTestsFromModule(module)))
+            module = load_module_fn(name, path)
+            tests = list(flatten_fn(loader.loadTestsFromModule(module)))
         except BaseException as exc:  # noqa: BLE001 - import/枚举失败要落到逐用例记录
-            module_errors[name] = _format_exc(exc)
+            module_errors[name] = format_exc_fn(exc)
             continue
         discovered[name] = {test.id(): test for test in tests}
         fp_by_module[name] = dict(getattr(module, "FP_BY_CLASS", {}) or {})
@@ -379,20 +513,70 @@ def run_manifest(
     suite = unittest.TestSuite()
     planned: List[Tuple[str, unittest.TestCase, str]] = []
     for test_id in selected:
-        name = _module_for(test_id, module_paths)
+        name = module_for_fn(test_id, module_paths)
         if name in module_errors:
-            result["cases"].append(_record(
+            result["cases"].append(record_fn(
                 test_id, "error", 0.0,
                 f"test module import failed: {module_errors[name]}", manifest))
             continue
         test = (discovered.get(name) or {}).get(test_id)
         if test is None:
-            result["cases"].append(_record(
+            result["cases"].append(record_fn(
                 test_id, "error", 0.0,
                 "test_id_not_found（冻结清单声明了该用例，但 TestLoader 未枚举到）", manifest))
             continue
         planned.append((test_id, test, name))
         suite.addTest(test)
+
+    # 独立包住每个真实测试方法：即使 unittest/TestResult 被 alias monkey-patch
+    # 成“永远通过”，runner 仍独立核对方法是否真的被调用、是否真的抛出了异常。
+    invoked_ids: set = set()
+    actual_failures: Dict[str, Tuple[str, str]] = {}
+    for test_id, test, _name in planned:
+        method_name = str(getattr(test, "_testMethodName", "") or "")
+        if not method_name:
+            continue
+        original_method = getattr(test, method_name)
+
+        def _guarded_test_method(
+            *,
+            _test_id: str = test_id,
+            _method: Any = original_method,
+            _failure_type: Any = getattr(test, "failureException", AssertionError),
+        ) -> Any:
+            invoked_ids.add(_test_id)
+            try:
+                return _method()
+            except BaseException as exc:  # noqa: BLE001 - 独立记录真实异常供最终对账
+                status = "failed" if isinstance(exc, _failure_type) else "error"
+                actual_failures[_test_id] = (status, format_exc_fn(exc))
+                raise
+
+        for attribute in (
+            "__unittest_skip__", "__unittest_skip_why__",
+            "__unittest_expecting_failure__",
+        ):
+            if hasattr(original_method, attribute):
+                setattr(_guarded_test_method, attribute,
+                        getattr(original_method, attribute))
+        setattr(test, method_name, _guarded_test_method)
+
+    pre_integrity = integrity_fn(runtime_snapshot)
+    if pre_integrity:
+        failure = "; ".join(pre_integrity)
+        result["error"] = pre_integrity[0]
+        targets = [(test_id, name) for test_id, _test, name in planned]
+        if not targets:
+            targets = [
+                (test_id, module_for_fn(test_id, module_paths))
+                for test_id in selected
+            ]
+        for test_id, name in targets:
+            result["cases"].append(record_fn(
+                test_id, "error", 0.0, failure, manifest,
+                fp_by_class=fp_by_module.get(name),
+            ))
+        return finalize_fn(result, started, forced=2)
 
     # 统一交给 TestSuite.run：setUpClass/tearDownClass、setUpModule/tearDownModule
     # 只在 TestSuite 里生效；逐条 test.run() 会静默跳过类级夹具（假失败）。
@@ -406,7 +590,7 @@ def run_manifest(
     def _on_case_timeout(test_id: str) -> None:
         failure = (f"test_timeout: 用例执行超过 {int(case_timeout)}s 未结束"
                    "（疑似死循环/阻塞或超慢算法），已中止本轮执行")
-        record = _record(test_id, "error", float(case_timeout), failure, manifest)
+        record = record_fn(test_id, "error", float(case_timeout), failure, manifest)
         payload = {
             "version": RUNNER_VERSION,
             "runner": {
@@ -427,12 +611,13 @@ def run_manifest(
         }
         if out_path:
             try:
-                _write_json(Path(out_path), payload)
+                write_json_fn(Path(out_path), payload)
             except OSError:
                 pass
+        stop_services_fn()
         os._exit(1)
 
-    suite_result = _SuiteResult(
+    suite_result = suite_result_cls(
         progress_path=progress_path,
         case_timeout=case_timeout,
         on_timeout=_on_case_timeout if out_path else None,
@@ -442,7 +627,9 @@ def run_manifest(
         try:
             suite.run(suite_result)
         except BaseException as exc:  # noqa: BLE001 - SystemExit/KeyboardInterrupt 也不能终止整轮取证
-            interrupted = _format_exc(exc)
+            interrupted = format_exc_fn(exc)
+    stop_services_fn()
+    post_integrity = integrity_fn(runtime_snapshot)
 
     planned_ids = {test_id for test_id, _, _ in planned}
     fixture_errors = {
@@ -462,39 +649,56 @@ def run_manifest(
             owners = {name, f"{name}.{class_name}" if class_name else name}
             hint = ""
             for holder in sorted(fixture_errors):
-                if _fixture_parent(holder) in owners:
+                if fixture_parent_fn(holder) in owners:
                     attributed.add(holder)
                     hint = hint or f"{holder}: {fixture_errors[holder]}"
             failure = hint or interrupted or "test was not executed（执行器在到达该用例前中断）"
-            case = _record(test_id, "error", 0.0, failure, manifest,
-                           fp_by_class=fp_by_module.get(name))
+            case = record_fn(test_id, "error", 0.0, failure, manifest,
+                             fp_by_class=fp_by_module.get(name))
             result["cases"].append(case)
             built.append((test_id, name, class_name, case))
             continue
         status = str(record.get("status") or "passed")
         failure = str(record.get("failure") or "")
         duration = float(record.get("duration") or 0.0)
+        independent_failure = actual_failures.get(test_id)
+        if independent_failure and status == "passed":
+            status, failure = independent_failure
+        if status == "passed" and test_id not in invoked_ids:
+            status = "error"
+            failure = "assertion_failed_independently: test method was not invoked"
+        if post_integrity and status == "passed":
+            status = "error"
+            failure = "; ".join(post_integrity)
         if status != "passed" and not failure:
             failure = "test failed without message"
-        case = _record(test_id, status, duration, failure, manifest,
-                       fp_by_class=fp_by_module.get(name))
+        case = record_fn(test_id, status, duration, failure, manifest,
+                         fp_by_class=fp_by_module.get(name))
         result["cases"].append(case)
         built.append((test_id, name, class_name, case))
 
     # 用例执行完之后才暴露的夹具错误（典型是 tearDownClass/tearDownModule）：
     # 归到该组最后一条用例上，不能让「全集 passed」掩盖未清理的失败。
     for holder in sorted(set(fixture_errors) - attributed):
-        parent = _fixture_parent(holder)
+        parent = fixture_parent_fn(holder)
         targets = [item for item in built
                    if parent in (item[1], f"{item[1]}.{item[2]}")]
         if not targets:
             continue
         _, _, _, case = targets[-1]
-        text = f"{holder}: {fixture_errors[holder]}"[:_FAILURE_LIMIT]
+        text = clip_failure_fn(f"{holder}: {fixture_errors[holder]}")
         case["status"] = "error"
         case["failure"] = text
         case["message"] = text
-    return _finalize(result, started)
+    if post_integrity:
+        result["error"] = post_integrity[0]
+        for case in result["cases"]:
+            if case.get("status") == "passed":
+                case["status"] = "error"
+                case["failure"] = "; ".join(post_integrity)
+                case["message"] = case["failure"]
+        return finalize_fn(result, started, forced=2)
+    return finalize_fn(result, started)
 
 
 def _fixture_parent(holder: str) -> str:
@@ -513,6 +717,7 @@ def _write_json(path: Path, payload: Dict[str, Any]) -> None:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    write_json_fn = _write_json
     parser = argparse.ArgumentParser(description="框架侧冻结测试执行器（只信任冻结清单）")
     parser.add_argument("--manifest", required=True, help="冻结清单 test_manifest.json 路径")
     parser.add_argument("--root", default=".", help="沙箱工作区根目录（测试 import 根）")
@@ -550,7 +755,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         }
         code = 2
     try:
-        _write_json(out_path, result)
+        write_json_fn(out_path, result)
     except OSError:
         traceback.print_exc()
         return 2

@@ -177,7 +177,10 @@ class DeveloperAgent(BaseAgent):
             "- 框架的测试套件与 UI 证据采集都靠这一行回读端口：没有这一行，整轮测试与 "
             "UI 证据全部按「服务启动超时」判失败。\n"
             "- 监听只能写在 `if __name__ == \"__main__\":` 或显式 start() 函数里，"
-            "模块级不得 `serve_forever()`（框架会对 `import 包` 做导入自检）。"
+            "模块级不得 `serve_forever()`（框架会对 `import 包` 做导入自检）。\n"
+            "- 未捕获异常不得静默吞成通用 500：框架测试与验收只看到响应体"
+            "`{\"error\":{\"code\":\"INTERNAL_ERROR\"}}`，服务日志里必须同时写出异常类型与"
+            "完整 traceback（`traceback.print_exc()` 或写进日志文件），否则 5 轮修复都无从定位。"
         )
 
     def prompt_extra_directive(self, task: NodeTask, perception: Perception) -> str:
@@ -405,6 +408,86 @@ class DeveloperAgent(BaseAgent):
                 break
         return "\n\n".join(chunks)
 
+    @staticmethod
+    def _symbol_outline(content: str, budget: int = 1600) -> str:
+        """截断点之后的顶层符号索引（仅签名，不含函数体）。
+
+        labslot-spa-09 实测：server.py 24,400 字符超过单文件预算 24,000，截断点落在
+        ``LabSlotHandler.handle_request`` 之后，``do_GET/do_POST/do_PATCH/do_DELETE``
+        整段「未下发」——研发在 optimize#4~#7 一直没看到这个类，也就没发现缺少
+        ``do_PUT``（隐藏用例期望 405，BaseHTTPRequestHandler 默认 501），最终失败。
+        截断时附一份索引，让模型至少知道截断点之后有哪些顶层符号与类方法名。
+        """
+        try:
+            tree = ast.parse(content)
+        except SyntaxError:
+            return ""
+        # 类与函数优先（缺 do_PUT 这类问题藏在方法里）；模块级赋值只在剩余预算里补充。
+        defs: List[str] = []
+        assigns: List[str] = []
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                defs.append(f"- L{node.lineno}: def {node.name}({ast.unparse(node.args)})")
+            elif isinstance(node, ast.ClassDef):
+                methods = [
+                    f"{child.name}({ast.unparse(child.args)})"
+                    for child in node.body
+                    if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
+                ]
+                defs.append(f"- L{node.lineno}: class {node.name} [" + ", ".join(methods) + "]")
+            elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                names = [t.id for t in targets if isinstance(t, ast.Name)]
+                if names:
+                    assigns.append(f"- L{node.lineno}: {', '.join(names)} = ...")
+        lines: List[str] = []
+        used = 0
+        for entry in defs + assigns:
+            if used + len(entry) > budget:
+                lines.append("- ...（索引已截断）")
+                break
+            lines.append(entry)
+            used += len(entry)
+        return "\n".join(lines)
+
+    @staticmethod
+    def _rank_source_files(names: List[str], contents: Dict[str, str],
+                           symbols: List[str], manifest: Dict[str, Any]) -> List[str]:
+        """源码注入顺序：按 ``symbols`` 优先级排序，命中越靠前的符号的文件越先占预算。
+
+        ``symbols`` 的顺序本身有意义（见 ``_relevant_symbols``）：缺陷单 op 排最前，
+        其次 public_api、方案 target、fp_mapping。labslot-spa-09 实测：60K 预算按
+        清单顺序（all_files 按文件名排）分配，前面文件吃掉预算后
+        ``labslot/waitlist.py`` 整份「未下发」；研发凭记忆重写该文件时把
+        ``join_waitlist`` 的返回对象改回副本，可见用例失败、全量回归连续 4 轮回滚。
+        命中越靠前符号的文件排越前；未命中任何符号的文件保持原顺序兜底。
+        """
+        order = [str(name) for name in symbols if str(name)]
+        if not order:
+            return list(names)
+        fp_files: Dict[str, int] = {}
+        for value in (manifest.get("fp_mapping") or {}).values():
+            text = str(value or "")
+            if "::" in text:
+                fp_files.setdefault(text.split("::", 1)[0].strip().replace("\\", "/"), 1)
+        ranked: List[tuple] = []
+        for position, name in enumerate(names):
+            normalized = str(name).replace("\\", "/")
+            content = contents.get(name) or ""
+            best = len(order) + 1
+            if normalized.endswith(".py"):
+                for index, symbol in enumerate(order):
+                    if re.search(
+                            rf"^\s*(?:async\s+)?(?:def|class)\s+{re.escape(symbol)}\b",
+                            content, re.M):
+                        best = min(best, index)
+                        break
+            if best > len(order) and normalized in fp_files:
+                best = len(order)
+            ranked.append((best, position, name))
+        ranked.sort(key=lambda item: (item[0], item[1]))
+        return [name for _best, _pos, name in ranked]
+
     def _relevant_symbols(self, perception: Perception, manifest: Dict[str, Any]) -> List[str]:
         """本轮修复真正要动的符号名：缺陷单 op + 契约 public_api symbol + 方案 target。"""
         symbols: List[str] = []
@@ -453,25 +536,34 @@ class DeveloperAgent(BaseAgent):
         if not names:
             return ""
         symbols = self._relevant_symbols(perception, manifest) if perception is not None else []
+        # 先读全文并按「是否含本轮要改的符号」排序（labslot-spa-09 实测：清单顺序按
+        # 文件名排，server.py 吃掉大部分预算后 waitlist.py 整份「未下发」，研发只能
+        # 凭记忆重写，把 join_waitlist 的返回对象改回副本 → 可见用例失败 → 全量回归
+        # 连续 4 轮回滚）。命中符号的文件先占预算，其余文件保持原顺序兜底。
+        contents: Dict[str, str] = {}
+        unreadable: List[str] = []
+        for name in names:
+            try:
+                text = sandbox.read_file(name)
+            except Exception:  # noqa: BLE001 - 文件缺失/越界都只跳过，不影响节点
+                unreadable.append(name)
+                continue
+            if text.strip():
+                contents[name] = text
+        ordered = self._rank_source_files(list(contents.keys()), contents, symbols, manifest)
         # 抽符号的预算与「文件头」预算分开记账：focus 预算不足时文件头会被挤掉，
         # 而文件头（import / 常量 / 数据结构）往往决定改动能否自洽。
         focus_total = max(int(total_cap * 0.45), 0)
         focus_used = 0
         blocks: List[str] = []
         used = 0
-        omitted: List[str] = []
+        omitted: List[str] = list(unreadable)
         truncated: List[str] = []
-        for name in names:
+        for name in ordered:
             if used >= total_cap:
                 omitted.append(name)
                 continue
-            try:
-                content = sandbox.read_file(name)
-            except Exception:  # noqa: BLE001 - 文件缺失/越界都只跳过，不影响节点
-                omitted.append(name)
-                continue
-            if not content.strip():
-                continue
+            content = contents[name]
             budget = min(per_file, total_cap - used)
             body = content
             if len(content) > budget:
@@ -480,8 +572,13 @@ class DeveloperAgent(BaseAgent):
                     focus = self._extract_symbol_source(
                         content, symbols, min(focus_total - focus_used, per_file))
                     focus_used += len(focus)
-                head_budget = max(budget - len(focus), budget // 3)
+                outline = (self._symbol_outline(content, min(1600, budget))
+                           if name.endswith(".py") else "")
+                head_budget = max(budget - len(focus) - len(outline), budget // 3)
                 body = content[:head_budget] + "\n# ...（源码在此截断，剩余内容未下发）"
+                if outline:
+                    body += ("\n\n# ==== 截断点之后的顶层符号索引（仅签名）====\n"
+                             + outline)
                 if focus:
                     body += ("\n\n# ==== 以下为本轮要修改的符号完整定义（位于截断点之后）====\n"
                              + focus)
@@ -921,7 +1018,9 @@ class DeveloperAgent(BaseAgent):
         return findings
 
     _FRAMEWORK_TARGET_RE = re.compile(
-        r"^(?:unittest\.(?:TestCase|TestSuite|TestLoader|TextTestRunner)(?:\.\w+)?"
+        r"^(?:unittest(?:\.(?:case|suite|result|loader|runner|main))?\."
+        r"(?:TestCase|TestSuite|TestResult|TestLoader|TextTestRunner|TestProgram)"
+        r"(?:\.\w+)?"
         r"|TestCase(?:\.\w+)?|pytest\.\w+(?:\.\w+)*)$"
     )
 
@@ -931,7 +1030,8 @@ class DeveloperAgent(BaseAgent):
         optimize#3 实测：测试套件自身缺陷（`self._assert_error` 调不到模块级函数）冻结后，
         模型在 `secure_mail/__init__.py` 导入时替换 `unittest.TestCase.run`，给每个用例
         临时绑定 `_assert_error` —— 不改测试文件却改写了测试运行机制，让 8 条假缺陷
-        消失。测试基础设施不是交付物：见则判自检失败并回滚本轮改动。
+        消失。测试基础设施不是交付物：见则判自检失败并回滚本轮改动。解析 import alias，
+        使 `import unittest as u; setattr(u.TestCase, ...)` 与直接写法同口径拒绝。
         """
         sandbox = getattr(self.ctx, "sandbox", None)
         if sandbox is None:
@@ -944,6 +1044,46 @@ class DeveloperAgent(BaseAgent):
                 tree = ast.parse(sandbox.read_file(name))
             except Exception:  # noqa: BLE001 - 读不到/解析失败不在这里报
                 continue
+            aliases: Dict[str, str] = {}
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        bound = alias.asname or alias.name.split(".", 1)[0]
+                        aliases[bound] = (
+                            alias.name if alias.asname else alias.name.split(".", 1)[0]
+                        )
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    for alias in node.names:
+                        if alias.name != "*":
+                            aliases[alias.asname or alias.name] = (
+                                f"{node.module}.{alias.name}"
+                            )
+
+            def _framework_target(node: Any) -> str:
+                if isinstance(node, ast.Name):
+                    return aliases.get(node.id, node.id)
+                if isinstance(node, ast.Attribute):
+                    prefix = _framework_target(node.value)
+                    return f"{prefix}.{node.attr}" if prefix else ""
+                if isinstance(node, ast.Subscript):
+                    value = _framework_target(node.value)
+                    index = node.slice
+                    if isinstance(index, ast.Constant) and isinstance(index.value, str):
+                        return f"{value}.{index.value}" if value else ""
+                    return ""
+                if isinstance(node, ast.Call):
+                    func = _framework_target(node.func)
+                    if func in {"__import__", "importlib.import_module"} and node.args:
+                        arg = node.args[0]
+                        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                            return arg.value
+                    if func in {"getattr", "builtins.getattr"} and len(node.args) >= 2:
+                        target = _framework_target(node.args[0])
+                        attr = node.args[1]
+                        if target and isinstance(attr, ast.Constant) and \
+                                isinstance(attr.value, str):
+                            return f"{target}.{attr.value}"
+                return ""
 
             def _record(node: Any, target_text: str, file_name: str = str(name)) -> None:
                 line = int(getattr(node, "lineno", 0))
@@ -969,16 +1109,46 @@ class DeveloperAgent(BaseAgent):
                     targets = [node.target]
                 elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
                       and node.func.id == "setattr" and len(node.args) >= 3):
-                    target_text = ast.unparse(node.args[0]) if hasattr(ast, "unparse") else ""
-                    if self._FRAMEWORK_TARGET_RE.match(target_text or ""):
+                    target_text = _framework_target(node.args[0])
+                    if self._FRAMEWORK_TARGET_RE.match(target_text):
                         _record(node, f"setattr({target_text}, ...)")
                     continue
                 for target in targets:
-                    if not isinstance(target, ast.Attribute):
-                        continue
-                    target_text = ast.unparse(target) if hasattr(ast, "unparse") else ""
-                    if self._FRAMEWORK_TARGET_RE.match(target_text or ""):
+                    target_text = _framework_target(target)
+                    if self._FRAMEWORK_TARGET_RE.match(target_text):
                         _record(node, target_text)
+        return findings
+
+    def _undefined_name_findings(self, files: List[str]) -> List[Dict[str, Any]]:
+        """静态检出引用未定义名字（docs/63 F-24）。
+
+        labslot-spa-12 实测：`labslot/services/booking.py::transition_booking` 用了未
+        import 的 `_now_text`，py_compile 与 `import 包` 自检全部通过，请求走到该行才
+        NameError → 500 INTERNAL_ERROR；optimize 连续 5 轮都改错方向、回退预算耗尽。
+        labslot-spa-11 的类体 `store = store` 同类。判定见 ``mas/namecheck.py``。
+        """
+        sandbox = getattr(self.ctx, "sandbox", None)
+        if sandbox is None:
+            return []
+        from ..namecheck import undefined_names
+
+        findings: List[Dict[str, Any]] = []
+        seen: set = set()
+        for name in files or []:
+            try:
+                source = sandbox.read_file(name)
+            except Exception:  # noqa: BLE001 - 读不到不在这里报
+                continue
+            for item in undefined_names(source, str(name)):
+                key = (str(name), int(item.get("line") or 0), str(item.get("name") or ""))
+                if key in seen:
+                    continue
+                seen.add(key)
+                findings.append({
+                    "rule": "undefined_name", "file": str(name),
+                    "line": int(item.get("line") or 0), "symbol": str(item.get("name") or ""),
+                    "message": f"{name}:{item.get('line')} {item.get('message')}",
+                })
         return findings
 
     def _patch_layer_findings(self, perception: Perception, package: str) -> List[Dict[str, Any]]:
@@ -1137,6 +1307,9 @@ class DeveloperAgent(BaseAgent):
                     if str(name).endswith(".py") and not self._is_test_file(name)
                 ]))
             findings.extend(self._framework_patch_findings(scan_py))
+            # 未定义名字引用（docs/63 F-24）：函数体内漏 import / 类体自引用赋值，
+            # py_compile 与 import 自检都看不见，运行到该行才 NameError。
+            findings.extend(self._undefined_name_findings(scan_py))
             if findings:
                 outcome["contract_findings"] = findings
                 outcome["ok"] = False
@@ -1154,12 +1327,32 @@ class DeveloperAgent(BaseAgent):
             outcome["toolchain_check"] = extra
             outcome["ok"] = bool(outcome["ok"] and extra["ok"])
             outcome["unsupported"] = bool(extra.get("unsupported"))
+            if not extra.get("ok") and not outcome.get("stderr_tail"):
+                # 把工具链失败的文件/命令/错误写进 stderr_tail：节点重试时上一轮被拒
+                # 原因来自 result.error，空原因会让模型无从修正（labslot-spa-08 实测：
+                # node_retry 的 reason 只有「导入自检失败: 」）。
+                details = []
+                for item in (extra.get("files") or []):
+                    if not item.get("ok"):
+                        details.append(
+                            f"{item.get('file')} :: {item.get('cmd') or item.get('reason', '')} "
+                            f"-> {item.get('reason') or 'exit ' + str(item.get('exit_code'))}")
+                outcome["stderr_tail"] = "\n".join(details)[:1200] or str(extra.get("stderr_tail") or "")[:1200]
         return outcome
 
     def _shape_probe(self, spec: Dict[str, Any], written: List[str]) -> Dict[str, Any]:
-        """交付形态文件探测（审计留痕）：声明形态 vs 沙箱真实文件探测形态。"""
+        """交付形态文件探测（审计留痕）：声明形态 vs 沙箱真实文件探测形态。
+
+        探测范围取「本轮写入文件 ∪ 沙箱全部交付文件」：optimize 轮只改 1~3 个文件时，
+        ``written`` 不含 ``web/index.html`` 等前端产物，labslot-spa-12 的
+        code_manifest v6 因此把已声明的 full_stack_spa 记成 probed=""、evidence=[]，
+        验收报告据此误判「前端形态证据不足」。``written`` 仍保留在候选集里（直接调用
+        _shape_probe 的单元测试没有沙箱文件时行为不变）。
+        """
         declared, _, _ = resolve_delivery_shape(spec or {})
-        probe = probe_delivery_shape(getattr(self.ctx.sandbox, "root", None), written)
+        files = list(dict.fromkeys([str(name) for name in (written or [])]
+                                   + self._all_deliverable_files()))
+        probe = probe_delivery_shape(getattr(self.ctx.sandbox, "root", None), files)
         return {"declared": declared, "probed": probe.get("shape") or "",
                 "evidence": probe.get("evidence") or []}
 
@@ -1316,6 +1509,11 @@ class DeveloperAgent(BaseAgent):
             if self_check.get("unsupported"):
                 result.error = ("交付语言不受支持（unsupported，fail closed）："
                                 + (self_check.get("stderr_tail") or self_check.get("note", ""))[:200])
+            elif self_check.get("toolchain_check") and self_check.get("exit_code") == 0:
+                # Python 导入自检已通过、失败来自非 Python 工具链校验（如 node --check
+                # 语法错误）：此前仍写「导入自检失败: 」且 stderr 为空，重试指令里
+                # 只剩一句空原因（labslot-spa-08 实测：模型看不到失败文件与错误行）。
+                result.error = f"非 Python 工具链校验失败: {self_check.get('stderr_tail', '')[-600:]}"
             else:
                 result.error = f"导入自检失败: {self_check.get('stderr_tail', '')[-600:]}"
 
@@ -1477,6 +1675,11 @@ class DeveloperAgent(BaseAgent):
         fix_items: List[Dict[str, Any]] = []
         all_ok = bool(self_check.get("ok"))
         rolled_back = bool(rollback.get("restored"))
+        # full_stack 形态的服务启动命令（与 tester/全量回归同源）：定向回归同样必须
+        # 带上，否则 SPA 用例在 setUpClass 直接 ServiceError，定向回归恒 0 通过
+        # （labslot-spa-08 实测：optimize#1 定向回归 0/1、紧接着全量回归 31/31）。
+        regression_service_cmd = [str(part) for part in
+                                  ((test_report.get("service") or {}).get("command") or [])] or None
         if not all_ok:
             # 自检未过（且已回滚）：代码回到了改动前，再跑定向回归只会把「上一轮就失败」
             # 的用例重跑一遍并记成「本轮修复未生效」。本轮如实记为未修复，不产生假证据。
@@ -1529,12 +1732,32 @@ class DeveloperAgent(BaseAgent):
                              "source": "hidden", "verified_by": "hidden_gate"},
                 )
                 continue
+            if str(bug.get("source") or "") == "ui":
+                # source=ui 的缺陷来自 tester 的 ui_evidence（浏览器断言），可见冻结
+                # 套件里没有它的 test_id：同样由 tester 复跑 ui_evidence 逐条闭环
+                # （labslot-spa-10 实测：UI 断言失败只让 test 节点判 fail、从不立缺陷单，
+                # 研发 optimize 看不到哪条 UI 检查失败）。
+                item["regression"] = {
+                    "cmd": "", "exit_code": None, "failed": None,
+                    "deferred": "ui_probe",
+                    "reason": "UI 断言由 tester 的 ui_evidence 复跑闭环；研发侧定向回归不适用",
+                }
+                item["regression_ok"] = None
+                fix_items.append(item)
+                self.ctx.events.emit(
+                    "bug_fix_deferred", agent=self.role_id, node=task.node_id,
+                    iteration=task.iteration,
+                    payload={"bug_id": bug.get("id"), "fp_id": bug.get("fp_id"),
+                             "source": "ui", "verified_by": "ui_probe"},
+                )
+                continue
             if frozen_suite is not None and bug.get("test"):
                 # 定向回归同样走框架 runner：--only 只在冻结清单内过滤，
                 # 测试文件没有 main/marker，不能再自行决定跑哪些 case。
                 execution = execute_frozen_suite(
                     self.ctx.sandbox, self.ctx.run_dir, frozen_suite,
                     iteration=task.iteration, only=str(bug["test"]), tag="developer",
+                    service_cmd=regression_service_cmd,
                 )
                 regression = execution.exec
                 parsed = execution.result or {}
@@ -1579,11 +1802,10 @@ class DeveloperAgent(BaseAgent):
         if self_check.get("ok") and not rolled_back and frozen_suite is not None and not no_work:
             # full_stack 形态必须带上服务启动命令，否则套件起不了服务、全量失败会被
             # 误判成「本轮改坏」而回滚——命令取自上一轮 test_report（与 tester 同源）。
-            service_cmd = [str(part) for part in
-                           ((test_report.get("service") or {}).get("command") or [])] or None
             execution = execute_frozen_suite(
                 self.ctx.sandbox, self.ctx.run_dir, frozen_suite,
-                iteration=task.iteration, tag="developer-full", service_cmd=service_cmd,
+                iteration=task.iteration, tag="developer-full",
+                service_cmd=regression_service_cmd,
             )
             parsed = execution.result or {}
             total = int(parsed.get("total") or 0)

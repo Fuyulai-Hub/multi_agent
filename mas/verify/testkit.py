@@ -22,15 +22,27 @@ import json
 import os
 import re
 import shutil
+import atexit
 import signal
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
-__all__ = ["PORT_MARKER", "Service", "ServiceError", "Response", "start_service"]
+__all__ = [
+    "PORT_MARKER", "Service", "ServiceError", "Response", "start_service", "stop_all",
+]
+
+#: 本进程已启动、尚未 stop() 的服务。生成出来的套件（尤其隐藏套件）可能每个用例
+#: 都调一次 start_service() 而从不 stop()：进程退出后服务仍在跑，占住隔离副本目录
+#: （Windows 下 cwd 被占用导致下一次 rmtree/copytree 失败）并泄漏端口（labslot-spa-08
+#: 实测：验收阶段因泄漏服务锁住 workspace_copy 目录，整轮运行崩溃且无 run_summary）。
+#: 这里统一登记，在解释器退出与 runner 收尾时兜底回收。
+_LIVE_SERVICES: List["Service"] = []
+_LIVE_LOCK = threading.Lock()
 
 PORT_MARKER = "MAS_UI_PORT="
 #: 兼容真实框架的常见启动日志（Uvicorn: "Uvicorn running on http://127.0.0.1:8000"）。
@@ -50,6 +62,44 @@ class ServiceError(RuntimeError):
     """服务无法启动/无法就绪/响应不可解析。"""
 
 
+class _CallableDict(dict):
+    """既是 dict 又可调用：兼容 ``resp.json['x']`` 与 ``resp.json()['x']`` 两种写法。
+
+    labslot-spa-11 实测：隐藏套件 22/24 失败统一为
+    ``TypeError: 'dict' object is not callable``（用例按 requests 风格写
+    ``resp.json()``，共 47 处），而 ``Response.json`` 是返回 dict 的 property。
+    返回可调用的 dict 子类，两种访问方式都成立且 ``isinstance(x, dict)`` 不变。
+    """
+
+    def __call__(self) -> "_CallableDict":
+        return self
+
+
+class _CallableList(list):
+    """既是 list 又可调用：兼容 ``resp.json[0]`` 与 ``resp.json()[0]``。"""
+
+    def __call__(self) -> "_CallableList":
+        return self
+
+
+class _CallableStr(str):
+    """既是 str 又可调用：兼容 ``resp.text`` 与 ``resp.text()``。"""
+
+    def __call__(self) -> "_CallableStr":
+        return self
+
+
+def _callable_json(value: Any) -> Any:
+    """把 JSON 顶层容器包成可调用子类（标量保持原样）。"""
+    if isinstance(value, dict):
+        return _CallableDict(value)
+    if isinstance(value, list):
+        return _CallableList(value)
+    if isinstance(value, str):
+        return _CallableStr(value)
+    return value
+
+
 @dataclass
 class Response:
     status: int
@@ -58,12 +108,12 @@ class Response:
 
     @property
     def text(self) -> str:
-        return self.body.decode("utf-8", errors="replace")
+        return _CallableStr(self.body.decode("utf-8", errors="replace"))
 
     @property
     def json(self) -> Any:
         try:
-            return json.loads(self.text)
+            return _callable_json(json.loads(self.text))
         except ValueError as exc:
             raise ServiceError(
                 f"响应不是合法 JSON（status={self.status}）：{self.text[:300]}") from exc
@@ -91,29 +141,35 @@ class Service:
         self,
         method: str,
         path: str,
+        body: Any = None,
         *,
         json_body: Any = None,
         headers: Optional[Dict[str, str]] = None,
         timeout: float = 10.0,
         **extra: Any,
     ) -> Response:
-        # 兼容 requests 风格的关键字：生成出来的套件大量使用 `json=`/`body=`。
+        # 兼容 requests 风格的关键字与位置参数：生成出来的套件大量使用
+        # `json=`/`body=`，也会写 `svc.post(path, body_dict, headers=...)`
+        # （labslot-spa-12 实测：60 条用例 setUpClass 全部
+        # ``TypeError: Service.post() takes 2 positional arguments but 3 were given``）。
         # 之前这里直接 TypeError，套件里的 try/except 链吞掉异常后**丢掉了请求体**，
         # 60 条用例里 44 条因此登录失败，却被记成 44 个交付物缺陷（labslot-spa-04）。
-        if json_body is None and "json" in extra:
-            json_body = extra.pop("json")
-        if json_body is None and "body" in extra:
-            json_body = extra.pop("body")
+        if body is None and "json" in extra:
+            body = extra.pop("json")
+        if body is None and "body" in extra:
+            body = extra.pop("body")
+        if json_body is not None:
+            body = json_body
         if extra:
             raise TypeError(f"Service.request() 收到未知参数: {sorted(extra)}")
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
         try:
-            body = None
+            raw_body = None
             merged = dict(headers or {})
-            if json_body is not None:
-                body = json.dumps(json_body, ensure_ascii=False).encode("utf-8")
+            if body is not None:
+                raw_body = json.dumps(body, ensure_ascii=False).encode("utf-8")
                 merged.setdefault("Content-Type", "application/json")
-            conn.request(method.upper(), path, body=body, headers=merged)
+            conn.request(method.upper(), path, body=raw_body, headers=merged)
             raw = conn.getresponse()
             return Response(raw.status, {k.lower(): v for k, v in raw.getheaders()}, raw.read())
         finally:
@@ -122,17 +178,17 @@ class Service:
     def get(self, path: str, **kwargs: Any) -> Response:
         return self.request("GET", path, **kwargs)
 
-    def post(self, path: str, **kwargs: Any) -> Response:
-        return self.request("POST", path, **kwargs)
+    def post(self, path: str, body: Any = None, **kwargs: Any) -> Response:
+        return self.request("POST", path, body, **kwargs)
 
-    def put(self, path: str, **kwargs: Any) -> Response:
-        return self.request("PUT", path, **kwargs)
+    def put(self, path: str, body: Any = None, **kwargs: Any) -> Response:
+        return self.request("PUT", path, body, **kwargs)
 
-    def patch(self, path: str, **kwargs: Any) -> Response:
-        return self.request("PATCH", path, **kwargs)
+    def patch(self, path: str, body: Any = None, **kwargs: Any) -> Response:
+        return self.request("PATCH", path, body, **kwargs)
 
-    def delete(self, path: str, **kwargs: Any) -> Response:
-        return self.request("DELETE", path, **kwargs)
+    def delete(self, path: str, body: Any = None, **kwargs: Any) -> Response:
+        return self.request("DELETE", path, body, **kwargs)
 
     def logs(self, tail: int = 4000) -> str:
         """服务日志尾部（失败断言时把它写进 message，排障不再靠猜）。"""
@@ -147,11 +203,29 @@ class Service:
         if self._stopped:
             return
         self._stopped = True
+        with _LIVE_LOCK:
+            try:
+                _LIVE_SERVICES.remove(self)
+            except ValueError:
+                pass
         _terminate(self.process)
         try:
             self._log_file.close()
         except OSError:
             pass
+
+    def shutdown(self) -> None:
+        """``stop()`` 的别名（测试套件常见写法；labslot-spa-10 隐藏套件 24/24 因
+        ``AttributeError: 'Service' object has no attribute 'shutdown'`` 全挂）。"""
+        self.stop()
+
+    def get_port(self) -> int:
+        """返回实际监听端口（``port`` 属性的方法形式；部分套件会探测 ``get_port``）。"""
+        return int(self.port)
+
+    def get_base_url(self) -> str:
+        """返回服务根地址（``base_url`` 属性的方法形式）。"""
+        return self.base_url
 
     def __enter__(self) -> "Service":
         return self
@@ -202,7 +276,27 @@ def start_service(
         _terminate(process)
         log_file.close()
         raise
-    return Service(process, port, log_path, log_file)
+    service = Service(process, port, log_path, log_file)
+    with _LIVE_LOCK:
+        _LIVE_SERVICES.append(service)
+    return service
+
+
+def stop_all() -> int:
+    """回收本进程启动过、尚未 stop() 的全部服务；返回回收数量。幂等、不抛异常。"""
+    with _LIVE_LOCK:
+        pending = list(_LIVE_SERVICES)
+    stopped = 0
+    for service in pending:
+        try:
+            service.stop()
+            stopped += 1
+        except Exception:  # noqa: BLE001 - 收尾清理不得反向打断进程退出
+            pass
+    return stopped
+
+
+atexit.register(stop_all)
 
 
 # ---------------------------------------------------------------- 内部实现

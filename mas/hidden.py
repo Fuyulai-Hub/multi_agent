@@ -20,6 +20,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from .contract import hidden_suite_dir
+from .testaudit import extract_test_methods
 from .verifier import TestVerifier, VerificationError, sign_payload, verify_signed
 
 __all__ = [
@@ -44,7 +45,17 @@ _SERVICE_RULE_IN_PROCESS = """6. 测试套件必须在沙箱超时内完成；�
 _SERVICE_RULE_MANAGED = """6. 测试套件必须在沙箱超时内完成。交付物是 full_stack Web 应用：
    禁止 import 交付包，改用 `from mas_testkit import start_service` 起服务（启动命令由框架注入），
    对真实 HTTP 响应断言；端口由 testkit 从 `MAS_UI_PORT=` 回读，不得写死；
-   不得用 subprocess / os.system 自建服务进程。"""
+   不得用 subprocess / os.system 自建服务进程。
+   `start_service()` 返回的 Service 对象**只有这些方法/属性**（用其它名字会 AttributeError）：
+   `base_url`（str）、`port`（int）、`get_port()`、`get_base_url()`、`get/post/put/patch/delete(path)`
+   （返回 Response：`.status/.headers`、`.text` 或 `.text()`、`.json` 或 `.json()` 均可）、
+   `logs(tail=4000)`、`stop()`/`shutdown()`，以及 `with start_service() as svc:`。
+   **契约里的持久化数据文件（如 data/labslot.json）在同一隐藏套件的多个用例之间共享**：
+   `with start_service() as svc:` 只重启服务进程，不会重置磁盘上的数据文件；
+   同一文件里的用例会看到前面用例写入的预约/设备/维护窗口。因此每个用例必须自建互不冲突的
+   实体或时段（唯一名称的设备、不同的日期/小时），或在自己用例内清理断言所需的数据，
+   不要假设每个用例开始时都是干净的种子库（labslot-spa-14 实测：多个用例都占同一设备的
+   同一时段，后面的用例因前面留下的预约而 409/409/201 != 400）。"""
 
 _SYSTEM_PROMPT = """你是一名独立隐藏测试工程师。你只能看到冻结的需求契约，看不到技术方案、\
 实现代码、代码清单或已有的可见测试。你的任务是仅依据契约推导可执行的功能/异常/边界用例，\
@@ -102,6 +113,29 @@ _PROTOCOL = """## 输出契约（必须只输出一个 JSON 对象）
 15. 运行隐藏用例时当前工作目录是**交付物根目录**（与可见套件一致），交付文档、配置、
     测试脚本等文件用相对路径（如 `docs/protocol.md`、`tests/`）读取即可；不要硬编码
     绝对路径或假设 cwd 是隐藏套件目录。
+16. 构造「篡改令牌/签名应被拒绝」的用例时，替换字符必须保证解码后的字节确实变化：
+    base64url 末字符含填充位，替换末字符为固定字符可能解码出完全相同的字节，
+    「篡改后的 token」其实仍然合法、断言偶发失败（labslot-spa-09 实测）；应替换中间
+    字符或改为截断/追加字符。
+17. 成功状态码：契约明确写了成功状态码（如「返回 201 + 预约对象」）就按契约断言；
+    契约只写行为/错误码、未写成功状态码时，不得硬断言 `== 200` 或 `== 201`——改断言
+    `self.assertIn(resp.status, (200, 201))`（labslot-spa-12 实测：`POST /api/waitlist`
+    契约只写了 400/409，隐藏用例断言 200，实现返回 201 必然失败）。
+18. 返回 JSON 形状：契约写明 `{items, total, ...}` 等形状时按契约解包；契约只写
+    「返回列表/返回维护窗口列表」未写顶层形状时，必须兼容 list 与 `{items: [...]}`：
+    `data = self._json(resp); items = data if isinstance(data, list) else data.get('items', [])`。
+19. 前端/UI 断言：契约写「401/403/404 必须有真实 UI 表现（文案或占位元素）」时，不得
+    要求 HTML+JS 源码里出现字面量 `'401'`/`'403'`/`'404'` 或某个 js 文件名；改为断言
+    可观测行为（如 `GET /` 返回 200 且正文包含 `<script`；未登录访问受保护视图跳转
+    `#/login`）。断言 HTML 片段时必须容忍属性引号风格：不要写死
+    `<script type="module" src="/assets/app.js">` 这种双引号字面量（实现输出单引号
+    `<script type='module' src='/assets/app.js'>` 语义等价但断言会失败，labslot-spa-13
+    实测）——改用 HTMLParser 解析标签属性，或归一化引号后再比较。种子数据字段值
+    （如 `display_name`）只有在契约 rules/samples 逐字写了该取值时才可断言，否则只
+    断言字段存在与类型。
+20. 「不影响/不改变」类规则：契约写「撤销后不影响其他人的 position」「删除后不自动
+    恢复」时，测试必须断言该值**保持不变**，不得断言它被重新计算/改变（labslot-spa-13
+    隐藏套件在 bob 撤销候补后断言 tech 的 position 从 2 变 1，与契约原文相反）。
 """
 
 
@@ -410,7 +444,7 @@ def validate_generated_suite(
     data: Dict[str, Any],
     spec: Dict[str, Any],
 ) -> Dict[str, Any]:
-    """在写盘/冻结前校验隐藏套件：结构、FP 覆盖、方法名唯一与断言存在。"""
+    """在写盘/冻结前校验隐藏套件：结构、FP 覆盖、方法名唯一与逐方法断言。"""
     errors: List[str] = []
     data = data if isinstance(data, dict) else {}
     files, file_errors = _normalize_files(data.get("files"))
@@ -488,6 +522,10 @@ def validate_generated_suite(
                 errors.append(f"hidden_case_method_missing:{method}")
             for method in sorted(defined - expected):
                 errors.append(f"hidden_method_without_case:{method}")
+            method_info = extract_test_methods(files)
+            for method in sorted(expected & defined):
+                if not (method_info.get(method) or {}).get("has_assert"):
+                    errors.append(f"hidden_method_without_assertion:{method}")
         if _assertion_count(files) == 0:
             errors.append("hidden_suite_has_no_assertions")
 
@@ -653,11 +691,14 @@ def rewrite_hidden_suite(
     package: str,
     amendment: Optional[Dict[str, Any]] = None,
     arbitrations: Optional[Dict[str, Any]] = None,
+    drop_arbitrations: Optional[Iterable[str]] = None,
 ) -> Dict[str, Any]:
     """重写并重新冻结隐藏套件（审计修订 / 回滚用），同步更新签名后的 hidden_meta。
 
     与 ``create_hidden_suite`` 不同：即使清单已存在也按 ``data`` 全量重写
     ``tests/`` 与冻结副本，并在 meta 中累积 ``amendments`` / ``arbitrations`` 审计记录。
+    ``drop_arbitrations`` 用于回滚：被作废的方法仲裁结论要同时从 meta 与冻结清单
+    的元数据里删掉，否则下一轮 ``pending`` 为空、旧断言被当成最终事实。
     """
     root, verifier = _hidden_verifier(config, Path(run_dir), sandbox, run_id)
     try:
@@ -678,6 +719,8 @@ def rewrite_hidden_suite(
     merged_arbs = dict(meta.get("arbitrations") or (existing or {}).get("arbitrations") or {})
     if isinstance(arbitrations, dict):
         merged_arbs.update(arbitrations)
+    for method in (drop_arbitrations or []):
+        merged_arbs.pop(str(method), None)
     tests_root = root / "tests"
     if tests_root.exists():
         shutil.rmtree(tests_root)
@@ -745,7 +788,11 @@ def record_hidden_arbitrations(
     if not isinstance(meta, dict) or not verify_signed(meta, config=config):
         return False
     arbitrations = dict(meta.get("arbitrations") or {})
-    arbitrations.update(updates)
+    for key, value in updates.items():
+        if value is None:
+            arbitrations.pop(str(key), None)
+        else:
+            arbitrations[str(key)] = value
     meta["arbitrations"] = arbitrations
     signed = sign_payload(meta, config=config)
     try:

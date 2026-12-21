@@ -780,6 +780,11 @@ class Sandbox:
         # 文件跑完即 NameError、一条用例都不回传，框架只能看到"用例数为 0"。
         findings.extend(self._unbound_json_findings(tree, relative, severity))
 
+        # 未定义名字引用（docs/63 F-24）：py_compile 与 import 自检看不见函数体内的漏
+        # import/漏定义，运行到那一行才 NameError（labslot-spa-12 的 `_now_text`、spa-11
+        # 的类体 `store = store`）。放在这里，自检与静态审查共用同一判定。
+        findings.extend(self._undefined_name_findings(source, relative, severity))
+
         # Web 服务生命周期（docs/15 补丁 3/4）：仅在 full_stack_* 形态下由 reviewer 经
         # severity_map 显式开启。developer.py 的 import 自检会执行 `python -c "import pkg"`，
         # 模块级 serve_forever() 会把这次自检挂到 180s 超时——这条规则把约束从"靠 prompt 自觉"
@@ -1300,10 +1305,24 @@ class Sandbox:
         """HTML 引用的相对路径资源是否存在。
 
         相对路径以**引用它的 HTML 文件所在目录**为基准（``webapp/page.html`` 里的
-        ``style.css`` 应解析到 ``webapp/style.css``）；再退回包根一带同年成名 assets/ 的常见写法。
+        ``style.css`` 应解析到 ``webapp/style.css``）；再退回包根一带同名 assets/ 的常见写法。
+        以 ``/`` 开头的根相对路径（SPA 常见：``labslot/web/index.html`` 引用
+        ``/assets/style.css`` 指向包内 ``labslot/web/assets/style.css``）先剥掉前导
+        斜杠再按同一口径查找——Windows 下 ``Path("labslot/web") / "/assets/x.css"``
+        会得到 ``\\assets\\x.css``（盘符根），越界后恒报 ``html_asset_missing``
+        （labslot-spa-08 实测：审查因此连续两轮阻塞）。
         """
+        normalized = str(ref).replace("\\", "/")
+        while normalized.startswith("./"):
+            normalized = normalized[2:]
+        normalized = normalized.lstrip("/")
+        if not normalized or any(part == ".." for part in normalized.split("/")):
+            return False
         base = Path(html_relative).parent
-        candidates = [str(base / ref), ref, f"assets/{ref}"]
+        candidates = [
+            str(base / normalized), normalized, f"assets/{normalized}",
+            str(base / "assets" / normalized),
+        ]
         for candidate in candidates:
             try:
                 if self.resolve(candidate).exists():
@@ -1417,6 +1436,27 @@ class Sandbox:
                 file=relative, line=used_line, symbol=name,
                 message=f"使用 {name} 但整个文件没有任何 `import {name}`（或等价的 {name} 绑定），"
                         "运行到该行必抛 NameError；测试文件里这会让结果回传协议静默失效、用例统计为 0",
+            ))
+        return findings
+
+    def _undefined_name_findings(
+        self, source: str, relative: str, severity: Any
+    ) -> List["Finding"]:
+        """引用了未定义的名字（函数体内漏 import / 类体自引用赋值）→ 运行到该处必 NameError。
+
+        docs/63 F-24：labslot-spa-12 的 `booking.py::transition_booking` 使用未 import 的
+        `_now_text`，py_compile 与 `import 包` 自检全部通过，5 轮 optimize 都报 500
+        INTERNAL_ERROR 直到回退预算耗尽；labslot-spa-11 的类体 `store = store` 同理。
+        判定逻辑在 ``mas/namecheck.py``（保守：星号导入/动态调用整文件跳过）。
+        """
+        from .namecheck import undefined_names
+
+        findings: List[Finding] = []
+        for item in undefined_names(source, relative):
+            findings.append(Finding(
+                rule="undefined_name", severity=severity("undefined_name", "major"),
+                file=relative, line=int(item.get("line") or 0),
+                symbol=str(item.get("name") or ""), message=str(item.get("message") or ""),
             ))
         return findings
 

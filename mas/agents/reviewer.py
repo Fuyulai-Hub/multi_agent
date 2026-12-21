@@ -317,43 +317,48 @@ class ReviewerAgent(BaseAgent):
             return []
         return [item.to_dict() for item in findings]
 
-    def perceive(self, task: NodeTask) -> Perception:
-        """审查节点感知：把 source=hidden 的未关闭缺陷从审查输入中剔除（docs/59）。
+    def _prepare_perceived_artifacts(
+        self, task: NodeTask, found: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """审查节点感知：把 source=hidden / source=ui 的未关闭缺陷从审查输入中剔除（docs/59）。
 
         隐藏缺陷由验收门禁的隐藏套件复跑闭环（只能在那里闭环），但 review 在 acceptance
         之前执行：若把 open 的隐藏缺陷摆进审查 Prompt，模型会以「隐藏缺陷未闭环」判
         reject → 回退 implement → 重新 test → 再次 review，永远到不了能复跑隐藏套件的
         门禁（真实运行 20261217-171001-8e78 实测）。审查只看交付源码/需求覆盖/可见测试
-        证据，隐藏缺陷留给门禁。
+        证据，隐藏缺陷留给门禁。``source=ui``（tester 的 ui_evidence 断言失败立出的缺陷）
+        同理：它由 tester 节点复跑 ui_evidence 逐条闭环，不是代码审查可判定的源码问题。
+
+        过滤发生在 BaseAgent 统一压缩+brief 之前，因此只 emit 一次压缩事件，且事件与
+        Prompt 都对应同一份过滤后的产物视图，不再回退到原始 found 重建 brief。
         """
-        perception = super().perceive(task)
+        found = super()._prepare_perceived_artifacts(task, found)
         if task.node_id != "review":
-            return perception
-        bugs = perception.found.get("bug_reports")
+            return found
+        bugs = found.get("bug_reports")
         if not isinstance(bugs, dict):
-            return perception
+            return found
         items = [item for item in (bugs.get("items") or []) if isinstance(item, dict)]
-        hidden_open = [
+        deferred = [
             item for item in items
-            if str(item.get("source") or "") == "hidden"
+            if str(item.get("source") or "") in ("hidden", "ui")
             and str(item.get("status") or "") == "open"
         ]
-        if not hidden_open:
-            return perception
-        hidden_ids = {id(item) for item in hidden_open}
+        if not deferred:
+            return found
+        deferred_ids = {id(item) for item in deferred}
+        hidden_count = sum(1 for item in deferred if str(item.get("source") or "") == "hidden")
+        ui_count = len(deferred) - hidden_count
         filtered = dict(bugs)
-        filtered["items"] = [item for item in items if id(item) not in hidden_ids]
-        filtered["open"] = max(0, int(bugs.get("open") or 0) - len(hidden_open))
-        filtered["hidden_open_deferred_to_gate"] = len(hidden_open)
-        perception.found["bug_reports"] = filtered
-        try:
-            max_chars = int(self.ctx.config.runtime.get("prompt_artifact_max_chars", 30000))
-            perception.artifacts_brief = self.ctx.blackboard.brief(
-                sorted(perception.found.keys()), max_chars_per_item=max_chars,
-                data=dict(perception.found))
-        except Exception:  # noqa: BLE001 - 重建 brief 失败不拖垮审查
-            pass
-        return perception
+        filtered["items"] = [item for item in items if id(item) not in deferred_ids]
+        filtered["open"] = max(0, int(bugs.get("open") or 0) - len(deferred))
+        if hidden_count:
+            filtered["hidden_open_deferred_to_gate"] = hidden_count
+        if ui_count:
+            filtered["ui_open_deferred_to_probe"] = ui_count
+        adjusted = dict(found)
+        adjusted["bug_reports"] = filtered
+        return adjusted
 
     def build_context(self, task: NodeTask, perception: Perception) -> Dict[str, Any]:
         manifest = perception.found.get("code_manifest") or {}
@@ -472,7 +477,9 @@ class ReviewerAgent(BaseAgent):
             "若 bug_reports 中出现 source=hidden 的未关闭缺陷，它们来自验收门禁的隐藏套件"
             "（run 工作区之外），只能由验收门禁在隐藏套件复跑通过后闭环；它们不是本次代码"
             "审查的阻塞项，也不得作为 review 驳回理由（否则 review 先于门禁拒绝，隐藏证据"
-            "永远无法复跑）。审查只依据交付源码确定性发现、需求覆盖与可见冻结测试证据。",
+            "永远无法复跑）。审查只依据交付源码确定性发现、需求覆盖与可见冻结测试证据。\n"
+            "source=ui 的未关闭缺陷（tester 的 ui_evidence 断言失败立出）同理：由 tester 复跑"
+            " ui_evidence 逐条闭环，不是代码审查可判定的源码问题，也不得作为 review 驳回理由。",
         ]
         sources: List[str] = []
         budget = 40000
@@ -915,12 +922,16 @@ class ReviewerAgent(BaseAgent):
 
         确定性来源：build_context 已算好的 AST/Web 静态 findings + 功能点映射的
         符号级审计（文件存在 / 符号定义 / 通过的冻结测试 import 或使用）。
-        LLM 的自报 findings 保留为 ``advisory_findings``，但 ``blocking``/
-        ``blocking_items`` 只由框架写入——模型说 0 不能把 ``eval_usage``/语法错误/
-        未实现功能点洗掉；模型虚报阻塞也无法改变计数。
+        LLM 的自报 findings 通常是 advisory，模型说 0 不能把 ``eval_usage``/语法错误/
+        未实现功能点洗掉；模型虚报阻塞也不能改变计数。唯一例外是模型自相矛盾：
+        ``verdict=pass`` 却报告了配置中的 blocking severity（默认 critical/major）——
+        此时 fail closed，把这些严重发现计入阻塞并覆盖为 reject。
         """
         policies = dict(context.get("policies") or self.role.policies)
-        blocking_severities = set(policies.get("blocking_severities") or ("critical", "major"))
+        blocking_severities = {
+            str(item).strip().lower()
+            for item in (policies.get("blocking_severities") or ("critical", "major"))
+        }
         static = (context.get("static_analysis") or {}).get("findings") or []
         deterministic = self._exempt_test_style(
             [item for item in static if isinstance(item, dict)])
@@ -962,15 +973,26 @@ class ReviewerAgent(BaseAgent):
                 continue
             seen.add(key)
             merged.append(item)
-        blocking_items = [item for item in deterministic
-                          if str(item.get("severity", "")) in blocking_severities]
+        deterministic_blocking = [
+            item for item in deterministic
+            if str(item.get("severity", "")).strip().lower() in blocking_severities
+        ]
+        blocking_items = list(deterministic_blocking)
+        llm_verdict = str(data.get("verdict", "reject")).strip().lower()
+        contradictory_llm = [
+            item for item in llm_findings
+            if llm_verdict == "pass"
+            and str(item.get("severity", "")).strip().lower() in blocking_severities
+        ]
+        blocking_items.extend(contradictory_llm)
         original = data.get("blocking")
-        data["llm_verdict"] = data.get("verdict", "reject")
+        data["llm_verdict"] = llm_verdict
         data["llm_findings"] = llm_findings
         data["findings"] = merged
         data["blocking"] = len(blocking_items)
         data["blocking_items"] = blocking_items
-        data["deterministic_blocking"] = len(blocking_items)
+        data["deterministic_blocking"] = len(deterministic_blocking)
+        data["contradictory_llm_blocking"] = len(contradictory_llm)
         if blocking_items:
             data["verdict"] = "reject"
         if original != len(blocking_items):

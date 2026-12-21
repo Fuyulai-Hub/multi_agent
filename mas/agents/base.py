@@ -781,13 +781,16 @@ class BaseAgent:
         raise NotImplementedError
 
     # ---------------------------------------------------------------- 感知
-    def perceive(self, task: NodeTask) -> Perception:
-        names = self.ctx.config.collaboration.perception_of(self.role_id) or list(task.inputs)
-        found, missing = self.ctx.blackboard.require(names)
-        # 可选能力产物（baseline / baseline_regression / change_set）在绿地运行里本来就不存在：
-        # 不能把它们算进「缺失产物」，否则所有既有 Prompt 都会多出一段缺失提示。
-        optional = set(OPTIONAL_ARTIFACTS)
-        missing = [name for name in missing if name not in optional]
+    def _prepare_perceived_artifacts(
+        self, task: NodeTask, found: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """节点过滤/裁剪产物视图的扩展点（在压缩与 brief 渲染之前执行）。"""
+        return found
+
+    def _build_artifacts_brief(
+        self, task: NodeTask, found: Dict[str, Any],
+    ) -> str:
+        """统一完成产物压缩、事件留痕与 brief 渲染，避免角色旁路压缩链路。"""
         # 感知段单产物字符预算：调高前的历史默认 900 会把 12 个功能点的需求规格截到只剩 3 个 FP 片段
         # （attempt03 实测 implement/test 全程信息残缺）；代码默认与当前 system.yaml 实配均为 30000
         # （runtime.prompt_artifact_max_chars 可再调）
@@ -800,22 +803,34 @@ class BaseAgent:
         # bug_reports.items、env_probe 等字段做逻辑判断，若被压缩会改变行为（如空的 items）。
         compression = dict(self.ctx.config.runtime.get("context_compression") or {})
         enabled = bool(compression.get("enabled", False))
+        per_item_chars = int(compression.get("per_item_chars", max_chars) or max_chars)
+        total_chars = int(compression.get("total_chars", 32000) or 32000)
         result = compress.found_artifacts(
             found,
             enabled=enabled,
-            per_item_chars=int(compression.get("per_item_chars", max_chars) or max_chars),
-            total_chars=int(compression.get("total_chars", 32000) or 32000),
+            per_item_chars=per_item_chars,
+            total_chars=total_chars,
         )
         if enabled:
             self.ctx.events.emit(
-                "context_compressed", agent=self.role_id, node=task.node_id, iteration=task.iteration,
+                "context_compressed", agent=self.role_id, node=task.node_id,
+                iteration=task.iteration,
                 payload={"before_chars": result.before_chars, "after_chars": result.after_chars,
-                         "per_item_chars": int(compression.get("per_item_chars", max_chars) or max_chars),
-                         "total_chars": int(compression.get("total_chars", 32000) or 32000),
+                         "per_item_chars": per_item_chars, "total_chars": total_chars,
                          "compressed": result.compressed, "untouched": result.untouched},
             )
-        brief = self.ctx.blackboard.brief(sorted(found.keys()),
-                                          max_chars_per_item=max_chars, data=result.artifacts)
+        return self.ctx.blackboard.brief(
+            sorted(found.keys()), max_chars_per_item=max_chars, data=result.artifacts)
+
+    def perceive(self, task: NodeTask) -> Perception:
+        names = self.ctx.config.collaboration.perception_of(self.role_id) or list(task.inputs)
+        found, missing = self.ctx.blackboard.require(names)
+        # 可选能力产物（baseline / baseline_regression / change_set）在绿地运行里本来就不存在：
+        # 不能把它们算进「缺失产物」，否则所有既有 Prompt 都会多出一段缺失提示。
+        optional = set(OPTIONAL_ARTIFACTS)
+        missing = [name for name in missing if name not in optional]
+        found = self._prepare_perceived_artifacts(task, found)
+        brief = self._build_artifacts_brief(task, found)
         digest = self.ctx.bus.digest(self.role_id)
         return Perception(found=found, missing=missing, artifacts_brief=brief, bus_digest=digest)
 

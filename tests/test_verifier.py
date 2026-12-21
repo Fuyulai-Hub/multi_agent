@@ -282,13 +282,12 @@ class TestAttestationTests(unittest.TestCase):
         self.assertFalse(attestation["valid"])
         self.assertIn("duplicate_case_id", attestation["reasons"])
 
-    def test_no_assertions_is_invalid(self):
+    def test_no_assertions_is_rejected_before_freeze(self):
         self.test_path.write_text('"""空。"""\nimport unittest\n\n\nclass T(unittest.TestCase):\n'
                                   '    def test_functional_x(self):\n        pass\n', encoding="utf-8")
-        self.verifier.freeze("tests/test_all.py", 2)
-        attestation = self._attest(_parsed([_case("test_functional_x", "functional")]))
-        self.assertFalse(attestation["valid"])
-        self.assertIn("no_assertions_in_frozen_tests", attestation["reasons"])
+        with self.assertRaises(VerificationError) as caught:
+            self.verifier.freeze("tests/test_all.py", 2)
+        self.assertIn("test_functional_x", str(caught.exception))
 
     def test_exit_code_inconsistent_is_invalid(self):
         parsed = _parsed([_case("test_functional_add", "functional", status="failed")])

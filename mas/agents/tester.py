@@ -23,6 +23,7 @@ from ..testaudit import (
     build_audit_prompt,
     build_repair_prompt,
     extract_test_methods,
+    failure_signature,
     merge_cases_by_method,
     normalize_issues,
     normalize_verdicts,
@@ -127,6 +128,12 @@ class TestApi(unittest.TestCase):
    禁止读交付源码反推期望值，禁止把「接口不存在」写成 pass。
 5. 用例命名 `test_{category}_{op}_{name}`、单文件、三类覆盖、无 `main()`、不写结果文件——
    与 A 档完全一致；证据由框架 runner 汇总。
+6. `start_service()` 返回的 Service 对象**只有这些方法/属性**（用其它名字会 AttributeError，
+   如 `svc.shutdown()` 在旧版 testkit 不存在，现已兼容为 `stop()` 别名）：`base_url`、`port`、
+   `get_port()`、`get_base_url()`、`get/post/put/patch/delete(path)`（返回 Response：
+   `.status/.headers`、`.text` 或 `.text()`、`.json` 或 `.json()` 均可）、`logs(tail=4000)`、
+   `stop()`/`shutdown()`、`with start_service() as svc:`。每个用例各自 `start_service()` 时
+   务必在 `finally` 调 `stop()`（或 `shutdown()`），不要泄漏服务进程。
 '''
 
 
@@ -163,6 +170,15 @@ _BROWSER_PROTOCOL = '''浏览器级检查（full_stack_spa 形态必需，否则
 class TesterAgent(BaseAgent):
     role_id = "tester"
     task_kinds = {"default": "test_suite"}
+    _REOPENABLE_ATTESTATION_REASONS = {
+        "case_missing_fp_id",
+        "unknown_fp_id",
+        "no_assertions_in_frozen_tests",
+    }
+    _REOPENABLE_ATTESTATION_PREFIXES = (
+        "cases_without_assertions:",
+        "unknown_fp_id:",
+    )
     contracts = {
         "default": {
             "package": "",
@@ -194,11 +210,36 @@ class TesterAgent(BaseAgent):
                     "期望值只能来自需求契约（规则/样例），禁止读取研发实现代码反推",
                     "仅用标准库；import 被测包（package 字段指定的包名）下的公开接口",
                     "测试套件首次执行后由框架冻结（test_manifest.json 记录文件 hash、test_ids 与 fp_id 元数据）："
-                    "后续轮次提交的 tests/ 修改不会生效，执行的是冻结副本；测试自身崩溃/无法枚举用例时框架才会解冻重新生成"
+                    "后续轮次提交的 tests/ 修改不会生效，执行的是冻结副本；只有明确的测试编写缺陷"
+                    "（如未知 FP 绑定或缺少断言）才允许解冻重新生成，证据完整性失败一律 fail-closed"
                 ]
             },
         }
     }
+
+    @classmethod
+    def _reopenable_attestation_reasons(cls, attestation: Dict[str, Any]) -> set:
+        """仅返回明确的套件编写缺陷；混入任一证据完整性失败时整体 fail-closed。
+
+        attestation 一旦不可信（结果来源、manifest、冻结副本、退出码/摘要矛盾、
+        文件运行中被改写等），解冻后让模型重写测试会成为绕过门禁的入口。因此只有
+        「冻结内容本身合法、但绑定/断言覆盖是测试生成缺陷」的窄白名单允许重生成；
+        timeout 等交付物运行问题也不得通过换测试来消除。
+        """
+        reasons = {
+            str(item)
+            for item in (attestation.get("reasons") or [])
+            if str(item)
+        }
+        if not reasons:
+            return set()
+        allowed = {
+            reason for reason in reasons
+            if reason in cls._REOPENABLE_ATTESTATION_REASONS
+            or any(reason.startswith(prefix)
+                   for prefix in cls._REOPENABLE_ATTESTATION_PREFIXES)
+        }
+        return allowed if allowed == reasons else set()
 
     def build_context(self, task: NodeTask, perception: Perception) -> Dict[str, Any]:
         # 记住本轮的 code_manifest：_target_package 要用同一个 package 去核对
@@ -749,10 +790,23 @@ class TesterAgent(BaseAgent):
 
             # 4.2) 受限修订后的回归检测（docs/60）：修订后若出现「修订前通过、现在失败」
             # 的新破坏，立即回滚修订并重跑原冻结套件，绝不接受为了修 2 条而弄坏其它用例。
+            # 但回滚前先做一次复跑确认（labslot-spa-09 实测：修订只改了 2 个目标方法，
+            # 复跑时无关的 test_exception_dispatch_auth_priority 因偶发（令牌末字符
+            # base64url 填充位）失败，整个修订被丢弃，旧用例重新冻结且仲裁结论残留，
+            # 后续轮次不再仲裁，研发被迫按被判 test_defect 的旧断言改实现）。
             if last_amendment is not None:
                 current_failed = self._failed_refs(effective_cases)
                 newly_failed = sorted(
                     current_failed - set(last_amendment.get("old_failed") or []))
+                action = self._classify_amendment_regression(current_failed, last_amendment)
+                if action == "recheck" and exec_rounds < 8:
+                    last_amendment["recheck_done"] = True
+                    self.ctx.events.emit(
+                        "test_suite_amendment_recheck", agent=self.role_id,
+                        node=task.node_id, iteration=task.iteration, severity="info",
+                        payload={"newly_failed": newly_failed[:8],
+                                 "note": "修订后出现新失败，复跑一次确认是否偶发（如令牌末字符偶发）"})
+                    continue
                 if newly_failed:
                     restored = self._restore_suite_revision(task, last_amendment, result)
                     if isinstance(restored, dict):
@@ -791,6 +845,7 @@ class TesterAgent(BaseAgent):
                         "old_failed": pre_failed,
                         "old_data": outcome.get("old_data") or {},
                         "old_test_file": outcome.get("old_test_file") or test_file,
+                        "target_methods": list(outcome.get("target_methods") or []),
                     }
                     test_file = str(outcome.get("test_file") or test_file)
                     data = outcome.get("data") or data
@@ -865,19 +920,8 @@ class TesterAgent(BaseAgent):
                         bugs["closed"] += 1
         attestation_report = {key: value for key, value in attestation.items() if key != "cases"}
         if not attestation.get("valid"):
-            # 测试套件自身失效（无记录/协议崩溃/自报不一致/弱断言）允许下轮重新生成；
-            # 冻结文件被篡改或仅是验证口径缺口时不放开，避免“改测试”成为通过手段。
-            reopen_reasons = set(attestation.get("reasons") or []) - {
-                "test_files_changed_during_execution", "verification_gap"}
-            if parsed.get("timed_out_test"):
-                # 单用例执行超时是交付物缺陷（死循环/阻塞/超慢算法），不是套件自身失效：
-                # 看门狗只会留下超时用例这一条记录（其余用例记 manifest_cases_not_executed），
-                # 保留冻结套件，下一轮只改代码重跑同一套件（r6k 实测 10MB 附件加密 O(n^2)
-                # 卡死 180s → 0 用例 → 套件被判失效重生成，偏离到覆盖缺口死循环）。
-                reopen_reasons = {
-                    reason for reason in reopen_reasons
-                    if not str(reason).startswith("manifest_cases_not_executed")
-                }
+            # fail-closed：证据完整性失败绝不解冻；仅明确的套件编写缺陷才允许重生成。
+            reopen_reasons = self._reopenable_attestation_reasons(attestation)
             if reopen_reasons:
                 verifier.invalidate("; ".join(sorted(reopen_reasons)))
         elif root_cause.get("category") == "test_suite_defect":
@@ -886,6 +930,20 @@ class TesterAgent(BaseAgent):
             # task12-foodlink-spa-03 的 33 条用例就是这样两轮零增益的。
             verifier.invalidate(
                 "test_suite_defect: " + str(bugs.get("blocked_reason") or "")[:300])
+        # 6.4) 默认 ui_checks 必须在构造 test_report 之前赋值：此前放在 test_report 之后，
+        # 首轮 test_report["ui_checks"] 恒为空 → 下一轮 precomputed_generation 看到
+        # 「上一轮没有 ui_checks」重新生成整套测试（labslot-spa-10 实测：test#3 重新生成
+        # 的 ui_checks 与契约矛盾（用 STUDENT 登录后断言看板 charts:1，而契约要求仅
+        # TECHNICIAN/ADMIN 可见统计），且 UI 失败从不立缺陷单，test 节点 30/30 全通过
+        # 仍被判失败、回退预算耗尽）。
+        if shape == "full_stack_spa" and not (data.get("ui_checks") or []):
+            data["ui_checks"] = self._default_ui_checks()
+            self.ctx.events.emit(
+                "test_ui_checks_defaulted", agent=self.role_id, node=task.node_id,
+                iteration=task.iteration, severity="warning",
+                payload={"checks": len(data["ui_checks"]),
+                         "note": "契约未提供 ui_checks，按最小浏览器冒烟（首页可渲染）取证"},
+            )
         test_report = {
             "title": f"《{spec.get('title', '')}》业务测试报告",
             "test_file": test_file,
@@ -950,14 +1008,6 @@ class TesterAgent(BaseAgent):
         # 6.5) UI 证据（docs/15 前置 1 / B2）：**任何形态都发布**，值随形态变化。
         # 不发布会让门禁里引用 ui_evidence 的 criterion 因字段缺失判失败（expr BoolOp
         # 不短路），backend_only 的老任务被批量误伤——这是改动前 13 个用例失败的直接根因。
-        if shape == "full_stack_spa" and not (data.get("ui_checks") or []):
-            data["ui_checks"] = self._default_ui_checks()
-            self.ctx.events.emit(
-                "test_ui_checks_defaulted", agent=self.role_id, node=task.node_id,
-                iteration=task.iteration, severity="warning",
-                payload={"checks": len(data["ui_checks"]),
-                         "note": "契约未提供 ui_checks，按最小浏览器冒烟（首页可渲染）取证"},
-            )
         ui_evidence = self._collect_ui_evidence(
             data, summary, env_probe, verification, shape, service_cmd=service_cmd)
         self.publish(
@@ -975,6 +1025,17 @@ class TesterAgent(BaseAgent):
                          "failed_asserts": ui_evidence.get("failed_asserts", 0),
                          "error": ui_evidence["error"]},
             )
+        # 6.6) UI 断言失败必须进缺陷池（labslot-spa-10 实测）：ui_checks 里的断言失败
+        # 此前只进 ui_evidence.failed_asserts（让 test 节点判 fail），从不立缺陷单，
+        # 研发 optimize 看不到「哪个 UI 检查失败、期望什么、实际什么」，只能空转。
+        # 每条失败断言立一条 source=ui 的缺陷（与 source=hidden 同理：可见套件跑不到，
+        # 由本节点复跑 ui_evidence 时逐条闭环）。
+        ui_bug_change = self._merge_ui_bugs(bugs, ui_evidence, task, suite_manifest)
+        if ui_bug_change:
+            self.publish("bug_reports", bugs, task,
+                         summary=(f"缺陷总数 {bugs['total']}（open {bugs['open']}）"
+                                  + ("，UI 断言失败已立缺陷单" if ui_bug_change else "")))
+            result.artifacts["bug_reports"] = bugs
 
         # 存量基线回归（brownfield）：真实执行旧测试；失败就让测试节点 fail，
         # 让 optimize 在下一轮拿到明确反馈，而不是等到验收门禁才发现旧行为被改坏。
@@ -1101,6 +1162,26 @@ class TesterAgent(BaseAgent):
         return bool(self._runtime_section("contract_audit").get("enabled", True))
 
     @staticmethod
+    def _classify_amendment_regression(
+        current_failed: set, last_amendment: Dict[str, Any],
+    ) -> str:
+        """修订后出现「修订前通过、现在失败」的用例时怎么处理。
+
+        - ``recheck``：首次出现新失败且尚未复跑过 → 先原样复跑一次，排除偶发失败
+          （labslot-spa-09 实测：修订只改了 2 个目标方法，复跑时无关的
+          ``test_exception_dispatch_auth_priority`` 因令牌末字符 base64url 填充位
+          偶发失败，整份修订被丢弃，旧用例重新冻结）；
+        - ``revert``：复跑后仍失败 → 回滚修订并重跑原冻结套件；
+        - ``none``：没有新失败。
+        """
+        old_failed = set(last_amendment.get("old_failed") or [])
+        if not (set(current_failed) - old_failed):
+            return "none"
+        if not last_amendment.get("recheck_done"):
+            return "recheck"
+        return "revert"
+
+    @staticmethod
     def _failed_refs(cases: List[Dict[str, Any]]) -> set:
         """逐用例记录 → 失败用例引用集合（Class.method）。"""
         return {
@@ -1131,7 +1212,9 @@ class TesterAgent(BaseAgent):
         methods = set(extract_test_methods(files).keys())
         if not methods:
             return data, generation
-        system, user = build_audit_prompt(spec, files, cases, suite_kind="visible")
+        ui_checks = [item for item in (data.get("ui_checks") or []) if isinstance(item, dict)]
+        system, user = build_audit_prompt(
+            spec, files, cases, suite_kind="visible", ui_checks=ui_checks)
         audit = self.structured_call(
             task, task_kind="test_contract_audit", system=system, user=user,
             context={"spec": spec},
@@ -1145,7 +1228,8 @@ class TesterAgent(BaseAgent):
             self.ctx.events.emit(
                 "test_contract_audit_passed", agent=self.role_id, node=task.node_id,
                 iteration=task.iteration,
-                payload={"methods": len(methods), "cases": len(cases)})
+                payload={"methods": len(methods), "cases": len(cases),
+                         "ui_checks": len(ui_checks)})
             return data, generation
         self.ctx.events.emit(
             "test_contract_audit_flagged", agent=self.role_id, node=task.node_id,
@@ -1156,9 +1240,13 @@ class TesterAgent(BaseAgent):
         max_repairs = max(0, int(cfg.get("max_repairs", 1) or 0))
         if max_repairs <= 0:
             return data, generation
-        target_methods = [item["test"] for item in issues if item.get("test")]
+        target_methods = [item["test"] for item in issues
+                          if item.get("test") and not str(item["test"]).startswith("ui:")]
+        ui_targets = [str(item["test"])[3:] for item in issues
+                      if str(item.get("test") or "").startswith("ui:")]
         system2, user2 = build_repair_prompt(
-            spec, files, cases, issues, mode="repair", target_methods=target_methods)
+            spec, files, cases, issues, mode="repair", target_methods=target_methods,
+            ui_checks=ui_checks)
         repaired = self.structured_call(
             task, task_kind="test_contract_repair", system=system2, user=user2,
             context={"spec": spec},
@@ -1175,49 +1263,78 @@ class TesterAgent(BaseAgent):
             return (self._coverage_gaps(case_items, fps)
                     + self._binding_gaps(file_items, case_items, fp_ids))
 
-        errors = validate_revision(
-            files, new_files, cases, new_cases, target_methods, _structure_check)
+        if target_methods:
+            errors = validate_revision(
+                files, new_files, cases, new_cases, target_methods, _structure_check)
+        else:
+            errors = []
         if not errors:
             old_paths = sorted(str(item.get("path") or "") for item in files if isinstance(item, dict))
             new_paths = sorted(str(item.get("path") or "") for item in (new_files or [])
                                if isinstance(item, dict))
-            if old_paths != new_paths:
+            if target_methods and old_paths != new_paths:
                 errors.append("revision_paths_changed")
-        if not errors:
+        if not errors and target_methods:
             old_map = {str(item.get("path")): str(item.get("content") or "")
                        for item in files if isinstance(item, dict)}
             new_map = {str(item.get("path")): str(item.get("content") or "")
                        for item in (new_files or []) if isinstance(item, dict)}
             if old_map == new_map:
                 errors.append("revision_no_change")
+        new_ui_checks = None
+        if ui_targets:
+            raw_ui = rdata.get("ui_checks")
+            if isinstance(raw_ui, list):
+                merged_ui = [dict(item) for item in ui_checks]
+                by_name = {str(item.get("name") or ""): index
+                           for index, item in enumerate(merged_ui)}
+                for item in raw_ui:
+                    if not isinstance(item, dict) or not str(item.get("name") or "").strip():
+                        continue
+                    name = str(item.get("name"))
+                    if name in by_name:
+                        merged_ui[by_name[name]] = item
+                    else:
+                        merged_ui.append(item)
+                if merged_ui != ui_checks:
+                    new_ui_checks = merged_ui
+                else:
+                    errors.append("ui_checks_revision_no_change")
+            else:
+                errors.append("ui_checks_revision_missing")
+        if not errors and not new_ui_checks and not target_methods:
+            errors.append("revision_no_change")
         if errors:
             self.ctx.events.emit(
                 "test_contract_repair_rejected", agent=self.role_id, node=task.node_id,
                 iteration=task.iteration, severity="warning",
-                payload={"errors": errors[:10], "cases": target_methods})
+                payload={"errors": errors[:10], "cases": target_methods + ui_targets})
             return data, generation
         merged = dict(data)
-        merged["files"] = [item for item in (data.get("files") or [])
-                           if not (isinstance(item, dict)
-                                   and str(item.get("path", "")).startswith("tests/"))] \
-            + [item for item in new_files if isinstance(item, dict)]
-        merged["cases"] = [item for item in new_cases if isinstance(item, dict)]
-        written = self._write_test_files(task, {"files": [
-            item for item in merged["files"]
-            if isinstance(item, dict) and str(item.get("path", "")).startswith("tests/")
-        ]}, result)
-        if result.status == "fail" or not written:
-            self.ctx.events.emit(
-                "test_contract_repair_rejected", agent=self.role_id, node=task.node_id,
-                iteration=task.iteration, severity="warning",
-                payload={"errors": ["write_failed"], "cases": target_methods})
-            return data, generation
+        if target_methods:
+            merged["files"] = [item for item in (data.get("files") or [])
+                               if not (isinstance(item, dict)
+                                       and str(item.get("path", "")).startswith("tests/"))] \
+                + [item for item in new_files if isinstance(item, dict)]
+            merged["cases"] = [item for item in new_cases if isinstance(item, dict)]
+            written = self._write_test_files(task, {"files": [
+                item for item in merged["files"]
+                if isinstance(item, dict) and str(item.get("path", "")).startswith("tests/")
+            ]}, result)
+            if result.status == "fail" or not written:
+                self.ctx.events.emit(
+                    "test_contract_repair_rejected", agent=self.role_id, node=task.node_id,
+                    iteration=task.iteration, severity="warning",
+                    payload={"errors": ["write_failed"], "cases": target_methods})
+                return data, generation
+        if new_ui_checks is not None:
+            merged["ui_checks"] = new_ui_checks
         generation.data = merged
-        result.metrics["test_contract_repaired"] = len(target_methods)
+        result.metrics["test_contract_repaired"] = len(target_methods) + len(ui_targets)
         self.ctx.events.emit(
             "test_contract_repaired", agent=self.role_id, node=task.node_id,
             iteration=task.iteration, severity="warning",
-            payload={"cases": target_methods, "issues": issues[:12],
+            payload={"cases": target_methods + ui_targets, "issues": issues[:12],
                      "note": "冻结前已按冻结契约修订问题用例（其余方法 AST 不变）"})
         return merged, generation
 
@@ -1239,10 +1356,17 @@ class TesterAgent(BaseAgent):
             return None
         arbitrations = dict(manifest.get("arbitrations") or {})
         pending: List[Dict[str, Any]] = []
+        symptoms: Dict[str, str] = {}
         for case in failing_records:
             method = str(case.get("test") or "")
-            if method in arbitrations:
+            symptom = failure_signature(case.get("message"))
+            symptoms[method] = symptom
+            prior = arbitrations.get(method)
+            if isinstance(prior, dict) and str(prior.get("symptom") or "") == symptom:
                 continue
+            # 方法名已仲裁过但失败症状签名变了（例：iter1 因 500 判 impl_defect，修好后
+            # iter2 变成 201 != 400——其实是测试 helper 的 bug）：必须重新仲裁，
+            # 否则旧症状的结论会把该用例永久挡在仲裁之外（docs/63 F-29，spa-13 实测）。
             pending.append({
                 "test": f"{case.get('class', '')}.{method}",
                 "fp_id": case.get("fp_id", ""),
@@ -1285,7 +1409,9 @@ class TesterAgent(BaseAgent):
             return None
         verdicts = normalize_verdicts(generation.data, pending)
         updates = {
-            ref.rsplit(".", 1)[-1]: dict(info, iteration=task.iteration)
+            ref.rsplit(".", 1)[-1]: dict(
+                info, iteration=task.iteration,
+                symptom=symptoms.get(ref.rsplit(".", 1)[-1], ""))
             for ref, info in verdicts.items()
         }
         merged_arbs = dict(arbitrations)
@@ -1297,6 +1423,27 @@ class TesterAgent(BaseAgent):
                         if info.get("verdict") == "test_defect"]
         impl_defects = [ref for ref, info in verdicts.items()
                         if info.get("verdict") != "test_defect"]
+
+        def _revert_test_defect_verdicts() -> None:
+            """修订被拒/失败时撤回本次 test_defect 结论（docs/63 F-32）。
+
+            结论若留在 ``arbitrations`` 里，下一轮同一症状的 pending 为空，
+            该用例永远不会再被仲裁，也不会重试修订——labslot-spa-14 实测：
+            iter1 判 test_defect 后修订被 `revision_target_without_assertion`
+            拒掉，结论残留导致后续 5 轮都不再尝试修订。
+            """
+            if not test_defects:
+                return
+            restored = {key: value for key, value in merged_arbs.items()
+                        if key not in {ref.rsplit(".", 1)[-1] for ref in test_defects}}
+            for ref in test_defects:
+                bare = ref.rsplit(".", 1)[-1]
+                if bare in arbitrations:
+                    restored[bare] = arbitrations[bare]
+            try:
+                verifier.update_metadata({"arbitrations": restored})
+            except Exception:  # noqa: BLE001 - 撤回失败不拖垮节点
+                pass
         self.ctx.events.emit(
             "test_contract_arbitrated", agent=self.role_id, node=task.node_id,
             iteration=task.iteration, severity="warning" if test_defects else "info",
@@ -1327,6 +1474,7 @@ class TesterAgent(BaseAgent):
                       f"-{calls_done + 1}.md"),
         )
         if repaired is None:
+            _revert_test_defect_verdicts()
             return None
         rdata = repaired.data if isinstance(repaired.data, dict) else {}
         new_files = rdata.get("files")
@@ -1356,6 +1504,7 @@ class TesterAgent(BaseAgent):
                 "test_suite_amendment_rejected", agent=self.role_id, node=task.node_id,
                 iteration=task.iteration, severity="warning",
                 payload={"errors": errors[:10], "cases": test_defects})
+            _revert_test_defect_verdicts()
             return None
         old_digest = str(manifest.get("digest") or "")
         amendment = {
@@ -1374,6 +1523,7 @@ class TesterAgent(BaseAgent):
                 "test_suite_amendment_rejected", agent=self.role_id, node=task.node_id,
                 iteration=task.iteration, severity="warning",
                 payload={"errors": ["write_failed"], "cases": test_defects})
+            _revert_test_defect_verdicts()
             return None
         new_data = dict(data or {})
         non_test_files = [item for item in (data.get("files") or [])
@@ -1383,6 +1533,15 @@ class TesterAgent(BaseAgent):
         new_data["files"] = non_test_files + [item for item in new_files
                                               if isinstance(item, dict)]
         new_data["cases"] = [item for item in new_cases if isinstance(item, dict)]
+        # 修订生效后给被改方法的仲裁条目清空 symptom（docs/63 F-33）：修订后的用例若仍以
+        # 相同症状失败（例：修订只改了目标方法、没改到共享 helper），下一轮应能再次仲裁/
+        # 再次修订，而不是被「同症状已仲裁过」永久挡掉（labslot-spa-15 实测）。
+        post_arbs = dict(merged_arbs)
+        for method in target_methods:
+            entry = dict(post_arbs.get(method) or {})
+            if entry:
+                entry["symptom"] = ""
+                post_arbs[method] = entry
         try:
             new_manifest = verifier.freeze(
                 test_file, task.iteration, case_meta=new_cases,
@@ -1390,7 +1549,7 @@ class TesterAgent(BaseAgent):
                     str(item.get("path")) for item in new_files if isinstance(item, dict)],
                 metadata={
                     "amendments": list(manifest.get("amendments") or []) + [amendment],
-                    "arbitrations": merged_arbs,
+                    "arbitrations": post_arbs,
                     "cases_full": [item for item in new_cases if isinstance(item, dict)],
                 },
             )
@@ -1399,6 +1558,7 @@ class TesterAgent(BaseAgent):
                 "test_suite_amendment_rejected", agent=self.role_id, node=task.node_id,
                 iteration=task.iteration, severity="error",
                 payload={"errors": [f"refreeze_failed:{exc}"], "cases": test_defects})
+            _revert_test_defect_verdicts()
             return None
         self.ctx.events.emit(
             "test_suite_amended", agent=self.role_id, node=task.node_id,
@@ -1416,12 +1576,19 @@ class TesterAgent(BaseAgent):
             "amended": True, "test_file": test_file, "data": new_data,
             "suite_manifest": new_manifest,
             "old_data": old_data, "old_test_file": test_file,
+            "target_methods": list(target_methods),
         }
 
     def _restore_suite_revision(
         self, task: NodeTask, last_amendment: Dict[str, Any], result: AgentResult,
     ) -> Optional[Dict[str, Any]]:
-        """回滚一次受限修订（修订后出现新失败时），重新冻结原套件并保留回滚记录。"""
+        """回滚一次受限修订（修订后出现新失败时），重新冻结原套件并保留回滚记录。
+
+        回滚后必须把被回滚方法的仲裁结论一并清掉：labslot-spa-09 实测修订被回滚后
+        旧用例重新冻结，``arbitrations`` 仍留着 ``test_defect``，后续轮次看到该用例
+        已仲裁过就不再仲裁（``pending`` 为空），研发只能按被判 test_defect 的旧断言
+        改实现，形成死循环。清掉后下一轮可对同一方法重新仲裁。
+        """
         old_data = last_amendment.get("old_data") or {}
         old_files = [item for item in (old_data.get("files") or [])
                      if isinstance(item, dict)
@@ -1444,13 +1611,16 @@ class TesterAgent(BaseAgent):
             "kind": "revert",
             "reason": "amendment_caused_new_failures",
         }
+        arbitrations = dict(current.get("arbitrations") or {})
+        for method in (last_amendment.get("target_methods") or []):
+            arbitrations.pop(str(method), None)
         try:
             return verifier.freeze(
                 test_file, task.iteration, case_meta=old_cases,
                 suite_files=current.get("suite_files"),
                 metadata={
                     "amendments": list(current.get("amendments") or []) + [record],
-                    "arbitrations": current.get("arbitrations") or {},
+                    "arbitrations": arbitrations,
                     "cases_full": old_cases,
                 },
             )
@@ -1511,6 +1681,108 @@ class TesterAgent(BaseAgent):
             ],
             "expect": {"contains": "rendered"},
         }]
+
+    def _merge_ui_bugs(
+        self, bugs: Dict[str, Any], ui_evidence: Dict[str, Any],
+        task: NodeTask, suite_manifest: Dict[str, Any],
+    ) -> bool:
+        """把 UI 断言失败并入缺陷池（source=ui，由本节点每次复跑 ui_evidence 闭环）。
+
+        labslot-spa-10 实测：ui_checks 的断言失败只进 ``ui_evidence.failed_asserts``
+        让 test 节点判 fail，从不立缺陷单 → 研发 optimize 看不到「哪条 UI 检查失败、
+        期望/实际是什么」，连续 5 轮都只修可见用例里那条、UI 失败一直无人修。
+        与 source=hidden 同口径：可见套件跑不到它，闭环证据只能来自本节点复跑
+        ui_evidence 的结果（本轮通过的旧 UI 缺陷置 fixed；仍失败的保持 open 并刷新症状）。
+        """
+        asserts = [item for item in (ui_evidence.get("asserts") or [])
+                   if isinstance(item, dict)]
+        if not asserts and not ui_evidence.get("error"):
+            return False
+        items = bugs.setdefault("items", [])
+        by_id = {str(item.get("id") or ""): item for item in items
+                 if isinstance(item, dict)}
+        failing: List[Dict[str, Any]] = []
+        passing_refs = set()
+        for index, item in enumerate(asserts):
+            name = str(item.get("name") or f"ui-check-{index + 1}")
+            test_ref = f"ui.check::{name}"
+            if str(item.get("status") or "") == "passed":
+                passing_refs.add(test_ref)
+                continue
+            failing.append({"test": test_ref, "name": name, "item": item})
+        if ui_evidence.get("error") and not failing:
+            # 采集通道本身失败（浏览器未就绪/无 ui_checks/无启动命令）：不立交付物缺陷，
+            # 它是通道问题；证据留在 ui_evidence.error，由门禁与摘要体现。
+            return False
+        changed = False
+        for entry in failing:
+            test_ref = entry["test"]
+            bug_id = "BUG-" + hashlib.sha1(test_ref.encode("utf-8")).hexdigest()[:8]
+            symptom = clip_symptom(
+                f"UI 断言「{entry['name']}」失败：{str(entry['item'].get('message') or '')}")
+            prior = by_id.get(bug_id)
+            if prior is None:
+                bug = {
+                    "id": bug_id,
+                    "test": test_ref,
+                    "fp_id": "",
+                    "op": "ui",
+                    "category": "functional",
+                    "severity": "major",
+                    "symptom": symptom,
+                    "status": "open",
+                    "source": "ui",
+                    "detected_iteration": task.iteration,
+                    "detected_test_hash": str(suite_manifest.get("digest") or ""),
+                    "fixed_iteration": None,
+                    "evidence": {"log": f"evidence/ui/{entry['name']}_fail.txt"},
+                }
+                items.append(bug)
+                by_id[bug_id] = bug
+                bugs["new"] = list(bugs.get("new") or []) + [bug_id]
+                changed = True
+            elif prior.get("status") != "open":
+                prior.update({"status": "open", "symptom": symptom})
+                changed = True
+            elif prior.get("symptom") != symptom:
+                prior["symptom"] = symptom
+                changed = True
+        if passing_refs:
+            for item in items:
+                if (item.get("source") == "ui" and item.get("status") == "open"
+                        and str(item.get("test") or "") in passing_refs):
+                    item.update({"status": "fixed", "fixed_iteration": task.iteration,
+                                 "verified_by": "ui_probe"})
+                    changed = True
+        # UI 检查被契约审计修订改名/删除后，旧 UI 缺陷不再出现在本轮 asserts 里：
+        # 没有复测证据，按 stale 记账（与套件重生成后用例消失同口径），避免永远 open。
+        # 只在 ui_evidence 真实采集到断言时做（通道失败/error 时 asserts 为空，不能据此判 stale）。
+        if asserts and not ui_evidence.get("error"):
+            current_refs = {f"ui.check::{str(item.get('name') or '')}" for item in asserts}
+            for item in items:
+                if (item.get("source") == "ui" and item.get("status") == "open"
+                        and str(item.get("test") or "") not in current_refs):
+                    item.update({
+                        "status": "stale",
+                        "closure_note": "该 UI 检查已不在本轮 ui_checks 中（被修订改名或删除），"
+                                        "未获得复测证据；按 stale 记录，不计入已修复",
+                    })
+                    changed = True
+        if not changed:
+            return False
+        open_count = sum(1 for item in items if item.get("status") == "open")
+        fixed_count = sum(1 for item in items if item.get("status") == "fixed")
+        stale_count = sum(1 for item in items if item.get("status") == "stale")
+        blocked_count = int(bugs.get("blocked") or 0)
+        bugs.update({
+            "total": open_count + fixed_count + stale_count,
+            "open": open_count,
+            "fixed": fixed_count,
+            "closed": fixed_count,
+            "stale": stale_count,
+            "blocked": blocked_count,
+        })
+        return True
 
     def _test_syntax_findings(self, test_file: str) -> List[Dict[str, Any]]:
         """测试文件自身语法错误（docs/59 P0-2）：冻结前必须显式报出，不能吞成绑定缺口。
@@ -1638,6 +1910,7 @@ class TesterAgent(BaseAgent):
                    "suite_import_target_missing", "spa_service_self_managed",
                    "unittest_classmethod_assert", "unittest_self_call_module_function",
                    "test_file_syntax_error",
+                   "undefined_name",
                    "suite_import_module_not_in_public_api",
                    "suite_import_not_in_public_api")
         out: List[Dict[str, Any]] = []
@@ -1752,7 +2025,7 @@ class TesterAgent(BaseAgent):
     _SUITE_DEFECT_RULES = ("windows_spawn_extension", "spawn_unread_pipe",
                            "suite_import_target_missing", "spa_service_self_managed",
                            "unittest_classmethod_assert", "unittest_self_call_module_function",
-                           "test_file_syntax_error",
+                           "test_file_syntax_error", "undefined_name",
                            "suite_import_module_not_in_public_api",
                            "suite_import_not_in_public_api")
     # 测试文件内联启动外部程序的发现规则（见 Sandbox._command_bypass_findings）
@@ -2421,6 +2694,10 @@ class TesterAgent(BaseAgent):
                "with/if/for/try 等复合语句，必须拆成独立多行；保持全部方法与 cases 一一对应。"
                if any(str(item.get("rule")) == "test_file_syntax_error" for item in blocking)
                else "")
+            + ("\n\n测试文件引用了未定义的名字（见上面的行号与名字）：补上对应的 `import`/辅助函数/"
+               "常量定义，或改成正确的名字；不要删除用例或放宽断言。"
+               if any(str(item.get("rule")) == "undefined_name" for item in blocking)
+               else "")
         )
         bundle = PromptBundle(
             role=self.role_id, node=task.node_id, task_kind="test_suite_repair",
@@ -2804,6 +3081,11 @@ class TesterAgent(BaseAgent):
                         # 隐藏用例缺陷只在 acceptance 现场执行（20261025-063338-26c1）：
                         # 可见套件跑不到它 ≠ 已修复，闭环证据只能来自隐藏门禁复跑
                         # （Leader._merge_hidden_bugs 在隐藏套件通过时统一改 fixed）。
+                        items.append(prior)
+                        continue
+                    if prior.get("source") == "ui":
+                        # UI 断言缺陷由本节点的 _merge_ui_bugs 按 ui_evidence 逐条闭环：
+                        # 可见套件跑不到它，不能在这里被判 stale。
                         items.append(prior)
                         continue
                     # 本轮没有执行到该用例（被删/改名/执行集合缺失）→ 没有「已修复」证据。
