@@ -1,0 +1,10 @@
+# 研发 5 工具闭环 + LangChain 原生 Agent 后端（docs/67 解耦开关）
+# 相比 --profile tools：工具面不变（仍只有 CodingToolbox 的 5 个本地工具），
+# 循环改由 langchain.agents.create_agent + ChatOpenAI 驱动，不放开 25 工具与 shell 权限。
+runtime:
+  developer_tools:
+    enabled: true
+    langchain_backend: true
+
+system:
+  name: "多 Agent 任务协作系统（研发工具闭环 · LangChain 后端）"

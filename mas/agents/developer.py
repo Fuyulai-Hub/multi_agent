@@ -10,6 +10,7 @@ import shutil
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from ..errors import RunCanceledError
 from ..intent import probe_delivery_shape, resolve_delivery_shape
 from ..llm import Generation
 from ..schemas import AgentResult, NodeTask
@@ -196,6 +197,10 @@ class DeveloperAgent(BaseAgent):
         if task.node_id not in ("implement", "optimize"):
             return api_block
         failure_block = self._failing_tests_block(perception) if task.node_id == "optimize" else ""
+        if self._developer_tools_cfg(task) is not None:
+            # 工具闭环：源码由模型按需 read_file 取，不预塞 6 万字符；契约/失败证据仍注入。
+            return (api_block + failure_block
+                    + self._baseline_regression_directive(perception))
         if self._edit_tools_enabled(task):
             # 工具模式下源码由模型按需 read_file 取；基线回归证据仍要进 Prompt。
             return (api_block + self._edit_tools_directive() + failure_block
@@ -610,6 +615,236 @@ class DeveloperAgent(BaseAgent):
         return head + "\n\n" + "\n\n".join(blocks)
 
     # ---------------------------------------------------------------- 执行
+    # ---------------------------------------------------------------- 工具闭环（docs/65）
+    TOOL_LOOP_PROTOCOL = """## 工具闭环执行模式
+
+本节点不再一次性输出全量 JSON 文件清单，而是通过以下真实工具在工作区沙箱里完成任务：
+- `list_files(sub, pattern)`：列出工作区文件
+- `read_file(path, offset)`：读取文件当前内容（修改前先读）
+- `write_file(path, content)`：新建或覆盖写入文件
+- `edit_file(path, old_string, new_string)`：把文件中唯一出现的 old_string 精确替换为 new_string（改已有文件优先用它，不要整份重写）
+- `run_command(argv 或 command)`：在工作区根执行命令（白名单解释器 python / node / npm / npx；不支持 shell 管道、重定向与 &&），返回真实退出码与输出
+
+规则：
+1. 路径一律用相对工作区根目录的路径（如 pkg/core.py），严禁绝对路径与 `../`；不得修改冻结测试文件。
+2. 写完代码必须用 `run_command` 实际运行验证（如 `python -m compileall -q .`、`python -m pytest -q`、`python -c "..."` 复现），按真实输出定位并修复；不要只凭推测声称通过。
+3. 实现必须满足需求规格 `public_api` 的模块、符号、签名、返回字段与错误码约定（逐字一致）。
+4. 修复轮先 `read_file` 看当前代码，做最小必要修改，保留已通过的行为。
+5. 完成后不要再调用任何工具，只输出一个 JSON 对象（不调用工具即视为结束）。"""
+
+    TOOL_LOOP_FINAL_CONTRACT = """# 完成时的输出（不调用工具的最终一步）
+
+只输出一个 JSON 对象（不要输出 JSON 之外的文字）：
+{
+  "summary": "本轮做了什么、运行了哪些验证命令及其真实结果",
+  "package": "交付包名（顶层模块名）",
+  "fp_mapping": {"FP-01": "relative/path.py::symbol"},
+  "fix_strategies": {"op": "该缺陷的修复策略（修复轮可选）"},
+  "notes": "契约冲突或未实现说明（没有则留空）"
+}
+- `files` 字段不需要再提供：哪些文件被写/改由框架按工具落盘事实记录。
+- `fp_mapping` 的 value 必须是 `沙箱相对路径::符号`（类方法写 `Class.method`），且符号真实存在。"""
+
+    def _developer_tools_cfg(self, task: NodeTask) -> Optional[Dict[str, Any]]:
+        """工具闭环开关：runtime.developer_tools.enabled 且节点命中白名单才启用。
+
+        默认关闭（config/system.yaml 实配 enabled: false）——保持既有 JSON 通道与
+        1100+ 回归测试逐字节不变；用 ``--profile tools`` 灰度开启。
+        """
+        runtime = getattr(self.ctx.config, "runtime", None) or {}
+        cfg = dict(runtime.get("developer_tools") or {})
+        if not bool(cfg.get("enabled", False)):
+            return None
+        nodes = [str(item) for item in (cfg.get("nodes") or [])]
+        if nodes and task.node_id not in nodes:
+            return None
+        return cfg
+
+    def act(self, task: NodeTask) -> AgentResult:
+        """implement / optimize 可走工具闭环；方案节点与未启用时走 BaseAgent.act 原路径。"""
+        cfg = self._developer_tools_cfg(task)
+        if cfg is None:
+            return super().act(task)
+        return self._act_with_tool_loop(task, cfg)
+
+    def _act_with_tool_loop(self, task: NodeTask, cfg: Dict[str, Any]) -> AgentResult:
+        """真实工具闭环替代「一次吐全量 JSON 文件清单」：模型边写边看编译/测试输出再修。"""
+        from ..tool_loop import CodingToolbox, run_tool_loop
+
+        result = AgentResult()
+        try:
+            perception = self.perceive(task)
+            experience = self.retrieve_experience(task, perception)
+            context = self.build_context(task, perception)
+            if task.node_id == "optimize":
+                # 与 precomputed_generation 同义：改动前快照，供 _apply_fix 自检失败回滚。
+                self._pending_snapshot = self._snapshot_code(task)
+            bundle = self._tool_loop_prompt(task, perception, experience)
+            runtime = getattr(self.ctx.config, "runtime", None) or {}
+            agent_tools_enabled = bool((runtime.get("agent_tools") or {}).get("enabled"))
+            if agent_tools_enabled:
+                from ..agent_tools import AGENT_TOOLS_PROTOCOL
+                bundle.system = (bundle.system or "") + "\n\n" + AGENT_TOOLS_PROTOCOL
+            result.prompt_path = bundle.path
+            result.metrics["experience_injected"] = len(bundle.experiences)
+            result.metrics["experience_tiers"] = bundle.tier_counts
+            result.metrics["skills_injected"] = len(bundle.skills)
+            result.consumed_experience = [item["id"] for item in bundle.experiences]
+
+            runtime = getattr(self.ctx.config, "runtime", None) or {}
+            tool_max_chars = int(runtime.get("tool_result_max_chars", 4000) or 0)
+            if agent_tools_enabled:
+                from ..agent_tools import AgentToolkit
+                toolbox = AgentToolkit(
+                    self.ctx.sandbox, config=self.ctx.config, run_dir=self.ctx.run_dir,
+                    events=self.ctx.events, llm=self.ctx.llm,
+                    runner=getattr(self.ctx, "tools", None), agent=self.role_id,
+                    read_max_chars=int(cfg.get("read_max_chars", 24000) or 24000),
+                    command_timeout=int(cfg.get("command_timeout", 180) or 180),
+                    result_max_chars=tool_max_chars,
+                    protected_provider=self._baseline_test_files,
+                )
+            else:
+                toolbox = CodingToolbox(
+                    self.ctx.sandbox, events=self.ctx.events, agent=self.role_id,
+                    read_max_chars=int(cfg.get("read_max_chars", 24000) or 24000),
+                    command_timeout=int(cfg.get("command_timeout", 180) or 180),
+                    result_max_chars=tool_max_chars,
+                    protected_provider=self._baseline_test_files,
+                )
+            use_langchain = False
+            # LangChain 后端解耦：除 25 工具 profile 外，显式设置
+            # developer_tools.langchain_backend=true 时，5 工具循环也可走
+            # langchain.agents.create_agent + ChatOpenAI（默认关闭，保持既有行为）。
+            developer_cfg = runtime.get("developer_tools") or {}
+            if agent_tools_enabled or bool(developer_cfg.get("langchain_backend")):
+                from ..langchain_runner import langchain_enabled
+                use_langchain = langchain_enabled(self.ctx.config)
+            if use_langchain:
+                from ..langchain_runner import run_langchain_tool_loop
+                loop = run_langchain_tool_loop(
+                    self.ctx.config, toolbox.langchain_tools(),
+                    system=bundle.system, user=bundle.user,
+                    max_steps=int(cfg.get("max_steps", 30) or 30),
+                    events=self.ctx.events, agent=self.role_id, node=task.node_id,
+                )
+                result.metrics["tool_loop_backend"] = "langchain"
+            else:
+                loop = run_tool_loop(
+                    self.ctx.llm, toolbox, system=bundle.system, user=bundle.user,
+                    role=self.role_id, node=task.node_id, task_kind=self.task_kind_for(task),
+                    iteration=task.iteration, max_steps=int(cfg.get("max_steps", 30) or 30),
+                    tool_max_chars=tool_max_chars, events=self.ctx.events,
+                    live_title=getattr(task, "title", "") or task.node_id,
+                    prompt_path=bundle.path,
+                )
+                result.metrics["tool_loop_backend"] = "mas_loop"
+            result.metrics["tool_loop_steps"] = loop.steps
+            result.metrics["tool_loop_tool_calls"] = loop.tool_calls
+            result.metrics["tool_loop_commands"] = len(toolbox.commands)
+            for generation in loop.generations:
+                self._trace_llm(task, bundle, generation, error=generation.error)
+            self._trace_context(task, result)
+            if loop.error:
+                result.status, result.error = "fail", loop.error
+                result.summary = result.error
+                self.ctx.events.emit(
+                    "node_error", agent=self.role_id, node=task.node_id,
+                    iteration=task.iteration, severity="error",
+                    payload={"error": result.error},
+                )
+                return result
+
+            files = self._collect_tool_loop_files(toolbox)
+            data: Dict[str, Any] = dict(loop.final_data or {})
+            data["files"] = files
+            if not data.get("mode"):
+                data["mode"] = "fix" if task.node_id == "optimize" else "first"
+            package = self._tool_loop_package(perception, data)
+            if package and not data.get("package"):
+                data["package"] = package
+            generation = Generation(
+                text=loop.final_text, data=data, provider="tool_loop", model="tool_loop",
+                finish_reason="stop",
+            )
+            result.metrics["generation"] = generation.to_dict()
+            self.apply(task, generation, perception, context, result)
+        except RunCanceledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 与 BaseAgent.act 同口径：节点异常转 fail
+            result.status = "fail"
+            result.error = f"{type(exc).__name__}: {exc}"
+            self.ctx.events.emit(
+                "node_error", agent=self.role_id, node=task.node_id,
+                iteration=task.iteration, severity="error",
+                payload={"error": result.error},
+            )
+        return result
+
+    def _tool_loop_prompt(self, task: NodeTask, perception: Perception, experience: Any):
+        """基于标准 Prompt 构造工具闭环版：保留上游产物/经验/约束，替换交付契约段。"""
+        from ..prompts import PromptBundle
+
+        std = self.build_prompt(task, perception, experience)
+        system = std.system.replace(
+            f"- 输出格式：{self.role.output_format}。",
+            "- 输出格式：通过工具闭环直接操作沙箱，最后一步不调用工具、只输出一个 JSON 总结。",
+        )
+        if self.TOOL_LOOP_PROTOCOL not in system:
+            system = system + "\n\n" + self.TOOL_LOOP_PROTOCOL
+        prefix = std.user.split("\n# 交付契约", 1)[0].rstrip()
+        user = prefix + "\n\n" + self.TOOL_LOOP_FINAL_CONTRACT
+        bundle = PromptBundle(
+            role=self.role_id, node=task.node_id, task_kind=self.task_kind_for(task),
+            iteration=task.iteration, system=system, user=user,
+            experiences=list(getattr(std, "experiences", []) or []),
+            skills=list(getattr(std, "skills", []) or []),
+            tier_counts=dict(getattr(std, "tier_counts", {}) or {}),
+        )
+        prompts = getattr(self.ctx, "prompts", None)
+        if prompts is not None and getattr(prompts, "enabled", False):
+            try:
+                bundle.path = prompts._save(bundle)
+            except Exception:  # noqa: BLE001 - 落盘失败不影响执行
+                bundle.path = None
+        return bundle
+
+    def _collect_tool_loop_files(self, toolbox: Any) -> List[Dict[str, Any]]:
+        """工具落盘事实 → apply 需要的 files[path, content]（内容读自沙箱当前状态）。"""
+        touched = sorted(set(toolbox.written) | set(getattr(toolbox.session, "touched", {}) or {}))
+        files: List[Dict[str, Any]] = []
+        for path in touched:
+            try:
+                content = self.ctx.sandbox.read_file(path)
+            except Exception:  # noqa: BLE001 - 已被删除的文件不算交付物
+                continue
+            files.append({"path": path, "content": content})
+        return files
+
+    @staticmethod
+    def _tool_loop_package(perception: Perception, data: Dict[str, Any]) -> str:
+        """交付包名：模型最终 JSON 声明 > requirement_spec.public_api 首个 module 的根包。"""
+        declared = str(data.get("package") or "").strip()
+        if declared:
+            return declared
+        spec = getattr(perception, "spec", None) or {}
+        api = spec.get("public_api") or []
+        if isinstance(api, list):
+            for item in api:
+                if not isinstance(item, dict):
+                    continue
+                module = str(item.get("module") or "").strip()
+                if module:
+                    return module.split(".")[0]
+        return ""
+
+    def _baseline_test_files(self) -> List[str]:
+        """brownfield 基线测试文件（工具闭环写入/编辑时受保护）。"""
+        manifest = self._baseline_manifest()
+        if not isinstance(manifest, dict):
+            return []
+        return [str(item) for item in (manifest.get("test_files") or []) if str(item)]
+
     def apply(
         self,
         task: NodeTask,

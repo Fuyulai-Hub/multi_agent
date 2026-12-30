@@ -16,10 +16,10 @@ system:
 # openai_compatible 走标准 /chat/completions 接口处理任意需求
 llm:
   provider: "openai_compatible"
-  # 当前经本机 Magpie 网关（127.0.0.1:3425）调用 WorkBuddy 的 Hy4 flash 免费版：
-  # Magpie /v1/models 报 context_window=960000、max_output_tokens=64000、free=true、rate=0；
-  # 当前版本对本机请求不校验 Key（实测占位 Key 可用），但依赖 Magpie 常驻且 WorkBuddy 登录态有效。
-  model: "workbuddy/hy4flash-free"
+  # 当前经本机 Magpie 网关（127.0.0.1:3425）调用 minimax-code/MiniMax-M3.1-Flash：
+  # Magpie /v1/models 报 context_window=1048576、max_output_tokens=524288、reasoning=true、
+  # 支持 tools/tool_choice/reasoning；本机请求不校验 Key（占位 Key 可用），依赖 Magpie 常驻。
+  model: "minimax-code/MiniMax-M3.1-Flash"
   base_url: "http://127.0.0.1:3425/v1"
   # API Key / BASE_URL 不写在本文件里，按优先级外注（后者覆盖前者）：
   #   1) config/credentials.yaml（本地凭据文件，前端「设为默认」写入）
@@ -336,6 +336,65 @@ runtime:
     thought_max_chars: 2000     # 单步思考落事件的字符上限（0=不截断；只影响留痕，不影响回传）
     observation_max_chars: 1500 # 单条观察结果落事件的字符上限（同上）
     require_thought: false      # true=某步未抽出思考时发 react_thought_missing 告警（不阻断）
+  # 直接执行模式（mas direct，docs/64）：单 Agent + 真实工具闭环 + 框架级真实验证。
+  # 与 8 节点流水线并列的一条执行入口：
+  #   · 模型直接读写文件（list_files/read_file/write_file/edit_file）并真实执行命令
+  #     （run_command，沙箱白名单解释器 python/node/npm/npx），边写边看真实输出再迭代；
+  #   · 模型声称完成后，由框架独立运行验证命令（compileall / pytest / node --check），
+  #     只以真实退出码判定通过，失败则把真实输出回灌给模型继续修复。
+  direct:
+    max_steps: 60               # 单次运行最大模型步数（每次工具调用或总结各算一步）
+    max_verify_rounds: 3        # 框架验证失败后最多回灌修复几轮
+    read_max_chars: 24000       # read_file 单次回灌上限（字符）
+    command_timeout: 180        # run_command 单次超时（秒）
+    verify_timeout: 300         # 框架验证命令单次超时（秒）
+    verify_commands: []         # 空=自动探测（python: compileall + pytest；js: node --check）；也可显式配置
+  # 研发工具闭环（docs/65）：implement / optimize 节点改用真实工具循环（mas/tool_loop.py 的
+  # list_files / read_file / write_file / edit_file / run_command），替代「一次性输出全量 JSON
+  # 文件清单」；模型边写边看编译/测试输出再修，落盘事实由宿主记录（不采信模型自报 files）。
+  # 默认 false 保持既有 JSON 通道与 1100+ 回归测试逐字节不变；用 --profile tools 灰度开启。
+  developer_tools:
+    enabled: false
+    nodes: ["implement", "optimize"]
+    max_steps: 30               # 单节点工具循环最大步数
+    read_max_chars: 24000       # read_file 单次回灌上限
+    command_timeout: 180        # run_command 单次超时（秒）
+    # 5 工具循环是否改用 LangChain 原生 Agent 后端（默认 false，保持既有 mas_loop 行为）。
+    # true 时仍只用 CodingToolbox 的 5 个本地工具，但循环由 langchain.agents.create_agent
+    # + ChatOpenAI 驱动；依赖缺失自动回退 mas_loop。无需放开 25 工具与 shell 权限。
+    langchain_backend: false
+  # 25 个通用 Agent 工具（docs/66，mas/agent_tools.py，LangChain StructuredTool 适配）：
+  # Read/Write/Edit/Glob/Grep/Bash/PowerShell/ViewImage/screenshot_file_preview/
+  # WebFetch/WebSearch/TaskCreate/TaskGet/TaskUpdate/TaskOutput/TaskList/
+  # AskUserQuestion/present_files/show_widget/widget_guidelines/Skill/Agent/
+  # ToolSearch/DeferExecuteTool/automation_update。
+  # enabled=true 时 mas direct 与 developer_tools 的 implement/optimize 改为下发这 25 个工具；
+  # 默认 false 保持既有 5 工具/JSON 通道与全量回归测试不变（灰度：--profile agent_tools）。
+  agent_tools:
+    enabled: false
+    langchain:
+      enabled: true             # 装了 langchain + langchain-openai 时用官方 create_agent + ChatOpenAI 跑工具循环；
+                                # 依赖缺失或 enabled=false 自动回退到 MAS 自研工具循环（events 标注 backend）
+    shell:
+      enabled: false            # Bash/PowerShell 要显式打开（沙箱本身仍硬拒 shell 解释器）
+      timeout: 120              # 单条 shell 命令超时（秒）
+      bash: ""                  # 空=自动探测（which bash / Git 安装路径）
+      powershell: ""            # 空=自动探测（pwsh / Windows PowerShell）
+    web:
+      provider: "bing_web"      # bing_web（免 key）| bing | tavily | serpapi
+      api_key: ""
+      endpoint: ""              # 可覆盖默认地址（测试桩用）
+      max_results: 5
+      timeout_s: 15
+      fetch_timeout: 20
+      fetch_max_chars: 20000
+    screenshot:
+      enabled: true             # screenshot_file_preview 需要 Python playwright
+    view_image:
+      max_data_url_bytes: 500000
+    subagent:
+      max_depth: 1              # Agent 工具嵌套深度上限
+      max_steps: 12             # 子代理工具循环最大步数
   # 模型实时输出（mas/live.py → run_dir/llm_live.jsonl → 面板 GET /api/run/live）：
   # 流式生成期间把增量文本（思考链 / 正文 / 工具名）落盘，面板对话气泡按字节偏移增量读，
   # 一次长生成（实测可达数十分钟）不必等结束才看得到内容。

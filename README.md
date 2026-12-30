@@ -26,12 +26,35 @@ python -m mas demo
 # 方式二：单次运行
 python -m mas run --requirement examples/requirements/order_pricing_service.md
 
+# 方式三：直接执行模式（docs/64，推荐用于“尽快把需求做出来”）
+#   单 Agent + 真实工具闭环（list_files/read_file/write_file/edit_file/run_command），
+#   模型边写边看真实编译/测试输出；模型声称完成后由框架独立执行验证命令（compileall +
+#   pytest + node --check），只认真实退出码；失败会把真实输出回灌给模型继续修。
+python -m mas direct --requirement examples/requirements/cli_tally_backend_only.md
+python -m mas direct --requirement "写一个 CLI 待办工具" --text --max-steps 30
+python -m mas direct --requirement examples/requirements/cli_tally_backend_only.md \
+       --verify-cmd "python -m pytest -q"
+
 # 文字需求描述输入
 python -m mas run --requirement "实现一个订单金额计算与校验服务库……" --text
 
 # 切换流程 Profile（配置驱动：新增方案评审节点 / 裁剪审查节点）
 python -m mas run --requirement examples/requirements/order_pricing_service.md --profile strict
 python -m mas run --requirement examples/requirements/order_pricing_service.md --profile lean
+
+# 研发工具闭环（docs/65）：implement / optimize 节点改用真实工具循环
+# （list_files / read_file / write_file / edit_file / run_command），边写边看编译/测试输出再修；
+# 默认关闭以保持既有行为，--profile tools 灰度开启。
+python -m mas run --requirement examples/requirements/cli_tally_backend_only.md --profile tools
+
+# 25 个通用 Agent 工具（docs/66）：Read/Write/Edit/Glob/Grep/Bash/PowerShell/ViewImage/
+# screenshot_file_preview/WebFetch/WebSearch/Task*/AskUserQuestion/present_files/show_widget/
+# widget_guidelines/Skill/Agent/ToolSearch/DeferExecuteTool/automation_update（LangChain
+# StructuredTool 适配，见 mas/agent_tools.py）；--profile agent_tools 同时启用 shell 与工具循环。
+# 工具循环默认由 LangChain create_agent + ChatOpenAI 驱动（docs/67，依赖缺失自动回退
+# mas/tool_loop.py 自研循环）；--profile tools_langchain 可只切后端不放开 25 工具与 shell。
+python -m mas direct --requirement examples/requirements/cli_tally_backend_only.md --profile agent_tools
+python -m mas run --requirement examples/requirements/cli_tally_backend_only.md --profile agent_tools
 
 # 需求附图输入（可重复；后缀限 png/jpg/jpeg/webp/gif，单张 ≤5MB）
 python -m mas run --requirement examples/requirements/order_pricing_service.md --image docs/flow.png
@@ -94,7 +117,7 @@ python frontend/server.py --port 8080
 > 仓库越大，源码注入预算与回归耗时越需要按项目调整。基线回归依赖沙箱解释器能跑通仓库测试；
 > 缺依赖/缺服务时门禁会如实失败，而不是把“没跑”记成“通过”。
 
-## 技术栈与依赖（2026-11-25 核对）
+## 技术栈与依赖（2026-12-31 核对）
 
 ### 运行环境
 
@@ -111,6 +134,8 @@ python frontend/server.py --port 8080
 | **PyYAML** | `>=6.0` | 配置、流程、技能 front-matter 解析 | `mas/config.py`、`mas/skills.py` 等 |
 | **langgraph** | `>=1.2,<2.0` | 编排层状态图（唯一驱动路径） | `mas/orchestration/` |
 | **langgraph-checkpoint-sqlite** | `>=3.0` | 图检查点 `graph.sqlite`（续跑权威源） | `mas/orchestration/checkpoint.py` |
+| **langchain** | `>=1.0,<2.0` | 25 工具 `StructuredTool` 定义与原生 Agent 工具循环（`create_agent`；依赖缺失自动回退自研循环） | `mas/agent_tools.py`、`mas/langchain_runner.py` |
+| **langchain-openai** | `>=1.0,<2.0` | LangChain 原生 Agent 后端的 `ChatOpenAI` 模型适配 | `mas/langchain_runner.py` |
 | **filelock** | `>=3.13` | 跨进程文件锁（黑板/经验库并发写） | `mas/filelock.py` |
 | **redis** | `>=5,<9` | Redis 客户端：运行注册表、缓存、分布式锁、Streams MQ | `mas/store/redis_backend.py` |
 | **mcp** | `>=2.3,<3` | 官方 MCP SDK：stdio/SSE 传输、会话与 JSON-RPC 帧 | `mas/mcp.py` |
@@ -139,12 +164,12 @@ python frontend/server.py --port 8080
 | --- | --- | --- | --- |
 | MySQL | 8.0 | 运行/事件/产物索引（SSOT 仍是 jsonl 与文件系统） | `docker compose -f deploy/docker-compose.store.yml up -d` |
 | Redis | 7 | 跨进程运行注册表、取消协调、Streams 任务队列 | 同上 |
-| LLM 端点 | OpenAI 兼容 | `/chat/completions`；无 Key 时用内置 `offline` 确定性 Provider | `config/system.yaml` 的 `llm` 段 |
+| LLM 端点 | OpenAI 兼容 | `/chat/completions`；`openai_compatible` 无 Key 直接报错，不自动回退 `offline`（切到 `provider: offline` 才用内置确定性 Provider） | `config/system.yaml` 的 `llm` 段 |
 
 ### 前端与测试
 
 - 前端：原生 HTML / CSS / JavaScript，无框架、无构建步骤；通过 `fetch` 轮询 `/api/*`。
-- 测试：`pytest`（`python -m pytest -q tests`）+ 标准库 `unittest`。2026-11-25 实测：无外部服务时 **788 passed / 16 skipped**；接入真实 Redis 后 **798 passed / 6 skipped**（MySQL 用例因未装 PyMySQL 跳过）。
+- 测试：`pytest`（`python -m pytest -q tests`）+ 标准库 `unittest`。2026-11-25 历史实测：无外部服务时 **788 passed / 16 skipped**；接入真实 Redis 后 **798 passed / 6 skipped**（MySQL 用例因未装 PyMySQL 跳过）。2026-12-31 在当前环境（Redis/MySQL/PyMySQL 均可用）实测 `pytest tests/ -q --ignore=tests/live_skill_call.py`：**1124 passed / 7 subtests passed**（0 skipped）。
 
 ## 重构原则与本次变更（2026-11-25）
 
@@ -244,11 +269,12 @@ python -m http.server 8001 --bind 127.0.0.1 --directory frontend
 ## 流程与状态机
 
 ```text
-intake(产品) ─▶ solution(研发) ─▶ implement(研发) ─▶ test(测试) ─▶ review(评审) ─▶ acceptance(门禁) ─▶ report(报告)
-                    ▲                │                  │    ▲            │              │
-                    │                │                  │    └── 审查驳回 ┘              │
-                    └── 测试失败/验收驳回 ──▶ optimize(研发: 修复+回归自测) ───────────────┘
-                                             修复后重新测试 → 重新审查，直至门禁通过
+主链：intake(产品) ─▶ solution(研发) ─▶ implement(研发) ─▶ test(测试) ─▶ review(评审) ─▶ acceptance(门禁) ─▶ report(报告)
+
+回退（按 `config/collaboration.yaml` 的 `rollback`）：
+  review 不通过      ──▶ implement（研发重新编码，阻塞问题清零后重新测试与审查）
+  test 不通过        ──▶ optimize（缺陷修复 + 回归自测）──▶ test ──▶ review
+  acceptance 不通过  ──▶ optimize（修复后重新测试 → 重新审查），直至门禁通过
 ```
 
 - **先测试后审查**：审查必须拿到“冻结测试真实通过”的证据，才能核验功能点是否被测试 import/使用
@@ -298,6 +324,8 @@ config/skills/<skill-id>/
 | `skill edit <id> --set k=v` / `skill remove <id>` | 修改 / 删除 |
 | `skill check <id>` | 装载校验：解析 → 参数校验 → 冒烟 |
 
+未声明 `smoke.command` 的技能只做静态校验，结果会明确标注「未做动态验证」。
+
 **沉淀不自动发生**：一次运行跑通后不会写入任何技能；只有在后续明确执行
 `skill add --from-run <run_id>` 时才提炼落盘，且只保留最终通过路径，剔除被回退的迭代、
 缺陷试错与绝对路径（替换为 `{{workspace}}` / `{{run_id}}` 等占位符）。
@@ -310,13 +338,12 @@ config/skills/<skill-id>/
 
 | 命令 | 说明 |
 | --- | --- |
-| `mcp add --name <n> --transport stdio\|sse ...` | 添加 |
+| `mcp add <n> --transport stdio\|sse ...` | 添加（`name` 为位置参数） |
 | `mcp list` / `mcp show <name>` / `mcp remove <name>` | 查看 / 删除 |
 | `mcp check <name> [--call <tool> --params '{...}']` | 参数校验 → 连接 → `initialize` 握手 → `tools/list` 冒烟 |
 
 `check` 失败时按阶段给出原因与修复建议：`parse`（未配置）、`validate`（参数非法）、
 `connect`（命令不存在 / 地址不可达）、`handshake`（握手失败）、`smoke`（工具调用失败）。
-未声明 `smoke.command` 的技能只做静态校验，结果会明确标注「未做动态验证」。
 
 ## 自学习闭环
 
@@ -334,7 +361,7 @@ config/skills/<skill-id>/
 
 离线 Provider 会消费结构化经验动作（`action_key`，如 `avoid_missing_function_docstring`、
 `guard_calc_shipping__boundary`），使“经验注入”产生确定性的行为变化——第二轮运行
-不再注入缺陷、不再缺文档字符串，步数从 12 降到 7。
+不再注入缺陷、不再缺文档字符串；`workspace/knowledge/metrics.jsonl` 实测同任务离线首轮 11 步（2 回退 / 1 审查驳回 / 5 缺陷）→ 次轮 7 步（0 回退 / 0 驳回 / 0 缺陷）。
 
 ## LLM 接入
 
@@ -349,7 +376,7 @@ config/skills/<skill-id>/
 
 | 优先级 | 通道 | 用法 |
 | --- | --- | --- |
-| 1（低） | `config/credentials.yaml` | 前端面板填写后点「设为默认」自动写入；也可手工编辑。该文件已在 `.gitignore` 中，不会进版本库 |
+| 1（低） | `config/credentials.yaml` | 前端面板「模型配置」弹窗点「保存」自动写入；也可手工编辑。该文件已在 `.gitignore` 中，不会进版本库 |
 | 2（中） | 环境变量 | 变量名由 `system.yaml` 的 `llm.api_key_env` / `llm.base_url_env` 指定，当前为 `MAS_LLM_API_KEY` / `MAS_LLM_BASE_URL`（未配置这两个键时回落 `OPENAI_API_KEY` / `OPENAI_BASE_URL`） |
 | 3（高） | 运行时注入 | 前端表单填写后直接发起（仅本次生效，不落盘）；或 CLI `python -m mas run ... --api-key sk-xxx --base-url https://.../v1` |
 
@@ -366,8 +393,9 @@ API Key、默认模型与令牌备注名：可先点「测试连接」校验 Key
 对话区的模型下拉框按当前 API Key 动态填充：Key 变更或所选模型不在可用列表时，
 自动回退到第一个可用模型并在状态栏给出明确提示。
 对话区左下角实时展示上下文用量（单次调用 token 峰值 / 模型上下文窗口 + 占比进度条），
-达到 80% 转橙、95% 转红并提示精简需求。窗口大小（端点不返回该值，平台公告当前不超过 256K）
-在「模型配置」弹窗的「上下文窗口」里填，写回 `system.yaml` 的 `llm.context_window`，改完进度条立即重算。
+达到 80% 转橙、95% 转红并提示精简需求。窗口大小由「模型配置」弹窗的「上下文窗口」填写，
+写回 `system.yaml` 的 `llm.context_window`，改完进度条立即重算；当前配置 `960000` 取自本机
+Magpie `/v1/models` 元数据，与早期 256K 公开端点口径不同，切换端点时需同步调整。
 
 > 离线模式的“确定性”体现在：代码生成、测试执行、静态审查、门禁判定全部真实发生，
 > 只有“自然语言理解”部分被规则化算子库替代，用于可重复回归。
@@ -409,8 +437,12 @@ mas/
 ├── mcp.py          # MCP 服务配置 + 官方 SDK 同步门面（stdio / sse）
 ├── toolrunner.py   # MCP 工具 ↔ function calling 适配器（工具调用闭环）
 ├── sandbox.py      # 沙箱执行 + AST 静态分析
-├── compress.py     # 上下文压缩（Prompt 感知段，默认关闭恒等返回）
+├── compress.py     # 上下文压缩（Prompt 感知段；开关 runtime.context_compression.enabled，当前配置已启用）
 ├── concurrency.py  # 线程池并行原语（保序 map）
+├── direct_agent.py # 直接执行模式（mas direct）：单 Agent 5 工具闭环 + 框架级真实验证
+├── tool_loop.py    # 研发工具闭环共享层（CodingToolbox 5 工具 + 自研循环）
+├── agent_tools.py  # 25 个通用 Agent 工具（LangChain StructuredTool 适配，docs/66）
+├── langchain_runner.py # LangChain 原生 Agent 后端（create_agent + ChatOpenAI，docs/67）
 ├── envprobe.py     # 环境探测（node / 浏览器 MCP 可用性，发布 env_probe 产物）
 ├── intent.py       # 交付形态意图识别（backend_only / full_stack_ssr / full_stack_spa）
 ├── sources.py      # 输入源适配（分类/文档抽取/飞书/上传暂存/附图）
@@ -421,7 +453,7 @@ mas/
 ├── worker.py       # 运行 worker：消费任务、心跳、ACK、重试、死信
 ├── store/          # MySQL/Redis 后端（PyMySQL + redis-py；连接失败自动降级不抛异常）
 ├── orchestration/  # LangGraph 编排层：state / nodes / graph / decision / checkpoint / runner
-├── leader.py       # 调度器：状态机/门禁/回退/协商/经验闭环
+├── leader.py       # 运行装配与收尾：_execute_node 复用执行/事件/广播/L1，调度与回退判定在 orchestration/decision.py
 ├── schemas.py      # 数据契约
 ├── errors.py       # 异常层级
 ├── agents/         # 5 个角色 Agent（基类 + 实现；基类含可选 ReAct 推理-行动循环，见 docs/34）

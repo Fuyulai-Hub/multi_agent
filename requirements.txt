@@ -6,6 +6,12 @@ PyYAML>=6.0
 langgraph>=1.2,<2.0
 langgraph-checkpoint-sqlite>=3.0
 
+# ---- LangChain 原生 Agent（docs/67）：25 工具执行后端 --------------------------
+# agent_tools 开启时优先用 langchain.agents.create_agent + ChatOpenAI 跑工具循环；
+# 缺失时自动回退到 mas/tool_loop.py 自研循环，不报错（事件标注 backend）。
+langchain>=1.0,<2.0
+langchain-openai>=1.0,<2.0
+
 # ---- 通用基础设施：运行必需（2026-11-25 重构）-------------------------------
 # filelock：跨进程文件锁（替换自研 msvcrt/fcntl 分支实现）。
 # redis：官方 Redis 客户端（替换自研 RESP2 协议解析；MQ / 运行注册表共用）。
@@ -28,5 +34,5 @@ mcp>=2.3,<3
 # 安装：pip install PyMySQL>=1.1
 # PyMySQL>=1.1
 
-# Redis 协调层（运行注册表 / 缓存 / 分布式锁）为零依赖实现：
-# mas/store/redis_backend.py 用标准库 socket 直接讲 RESP2 协议，无需 redis-py。
+# Redis 协调层（运行注册表 / 缓存 / 分布式锁）由 redis-py 承担：
+# mas/store/redis_backend.py 是其薄封装（保留 RedisClient / RedisBackend API）。

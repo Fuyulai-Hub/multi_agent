@@ -153,6 +153,24 @@ def cmd_run(args: argparse.Namespace) -> int:
     return 0 if summary.verdict == "pass" else 1
 
 
+def cmd_direct(args: argparse.Namespace) -> int:
+    """直接执行模式（docs/64）：单 Agent + 真实工具闭环 + 框架级真实验证。"""
+    from .config import load_requirement
+
+    config = _load(args)
+    _apply_credential_overrides(config, args)
+    title, text = load_requirement(args.requirement, as_text=args.text,
+                                   project_root=config.project_root)
+    from .direct_agent import DirectAgent
+
+    result = DirectAgent(config).run(
+        text, title=title, run_id=args.run_id, max_steps=args.max_steps,
+        verify_commands=args.verify_cmd or None,
+    )
+    print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+    return 0 if result.verdict == "pass" else 1
+
+
 def cmd_demo(args: argparse.Namespace) -> int:
     config = _load(args)
     _apply_credential_overrides(config, args)
@@ -617,6 +635,23 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--enqueue", action="store_true",
                        help="只投递到 Redis Stream，由 `python -m mas worker` 执行（需 runtime.mq 启用）")
     run_p.set_defaults(func=cmd_run)
+
+    direct_p = sub.add_parser(
+        "direct", help="直接执行模式：单 Agent 真实工具闭环 + 框架级真实验证")
+    direct_p.add_argument("--requirement", "-r", required=True,
+                          help="需求文档路径，或配合 --text 的文字需求描述")
+    direct_p.add_argument("--text", action="store_true", help="把 --requirement 当作文字需求描述")
+    direct_p.add_argument("--config", default="config", help="配置目录（默认 config）")
+    direct_p.add_argument("--profile", default=None, help="配置 Profile（strict / lean）")
+    direct_p.add_argument("--workspace", default=None, help="工作区目录（默认 workspace）")
+    direct_p.add_argument("--run-id", default=None, help="指定运行 ID")
+    direct_p.add_argument("--max-steps", type=int, default=None,
+                          help="最大模型步数（默认取 runtime.direct.max_steps）")
+    direct_p.add_argument("--verify-cmd", action="append", default=[],
+                          help="框架验证命令（可重复；缺省自动探测：compileall + pytest + node --check）")
+    direct_p.add_argument("--api-key", default=None, help="覆盖 API Key")
+    direct_p.add_argument("--base-url", default=None, help="覆盖 BASE_URL")
+    direct_p.set_defaults(func=cmd_direct)
 
     demo_p = sub.add_parser("demo", help="多轮演示：文档输入 + 经验复用 + 文字输入")
     demo_p.add_argument("--runs", type=int, default=2, help="文档模式运行次数（默认 2）")

@@ -1,0 +1,20 @@
+# 25 tools profile (docs/66): direct mode and pipeline implement/optimize use the
+# 25 tool AgentToolkit (mas/agent_tools.py, LangChain StructuredTool).
+# shell is enabled explicitly for local controlled workspaces; keep it false in production.
+runtime:
+  agent_tools:
+    enabled: true
+    shell:
+      enabled: true
+    subagent:
+      max_depth: 1
+      max_steps: 12
+  developer_tools:
+    enabled: true
+    nodes: ["implement", "optimize"]
+    max_steps: 30
+    read_max_chars: 24000
+    command_timeout: 180
+
+system:
+  name: "MAS (25 agent tools)"

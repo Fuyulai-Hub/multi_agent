@@ -1,0 +1,9 @@
+# 工具闭环 Profile（docs/65）：研发 implement / optimize 节点改用真实工具循环
+# （list_files / read_file / write_file / edit_file / run_command），替代一次性输出全量 JSON 文件清单。
+# 其余流程、门禁、角色与 base 配置完全一致（只叠加 runtime.developer_tools.enabled）。
+runtime:
+  developer_tools:
+    enabled: true
+
+system:
+  name: "多 Agent 任务协作系统（研发工具闭环）"
