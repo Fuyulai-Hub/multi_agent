@@ -508,10 +508,25 @@ button.danger-btn:disabled { opacity: .55; cursor: not-allowed; border-color: va
   border-radius: 999px; padding: 1px 8px;
 }
 .msg-meta { font-size: 12px; color: var(--muted); }
+.msg-error {
+  margin-top: 8px; padding: 7px 10px; border-radius: 7px;
+  background: rgba(248, 81, 73, .1); border: 1px solid rgba(248, 81, 73, .35);
+  color: var(--red); font-size: 12px; line-height: 1.55;
+  white-space: pre-wrap; word-break: break-word;
+}
+.msg-error[hidden] { display: none; }
+.msg.run-msg .bubble.run-failed { border-color: rgba(248, 81, 73, .55); }
 .msg-link { margin-top: 6px; font-size: 12px; color: var(--accent); }
 /* 气泡底部的操作条：「展开全部 / 收起全部」+ 跳转详情（按钮化后不再靠整块点击跳转） */
 .msg-actions, .live-tools { display: flex; align-items: center; gap: 10px; margin-top: 8px; flex-wrap: wrap; }
-.live-tools { margin-top: 6px; }
+.live-tools {
+  margin-top: 10px; padding: 6px 9px; border: 1px solid var(--border);
+  border-radius: 8px; background: rgba(88, 166, 255, .04);
+}
+.live-tools[hidden] { display: none; }
+.live-tools-title { font-size: 12px; font-weight: 700; color: var(--text); }
+.live-tools-count { font-size: 11.5px; color: var(--muted); }
+.live-tools-spacer { flex: 1 1 20px; }
 .live-toggle, .msg-actions .msg-link {
   background: transparent; border: 1px solid var(--border); border-radius: 6px;
   padding: 3px 10px; font-size: 12px; cursor: pointer; font-family: inherit;
@@ -548,6 +563,7 @@ button.danger-btn:disabled { opacity: .55; cursor: not-allowed; border-color: va
 }
 .live-call[data-status="ok"] .live-dot { background: var(--green); }
 .live-call[data-status="error"] .live-dot { background: var(--red); }
+.live-call[data-status="canceled"] .live-dot { background: var(--orange); }
 .live-who { color: var(--purple); font-family: Consolas, monospace; }
 .live-badge { flex: none; }
 .live-meta {
@@ -584,6 +600,16 @@ button.danger-btn:disabled { opacity: .55; cursor: not-allowed; border-color: va
   white-space: pre-wrap; word-break: break-word;
 }
 .live-error[hidden] { display: none; }
+
+.detail-error {
+  background: rgba(248, 81, 73, .08); border: 1px solid rgba(248, 81, 73, .35);
+  border-radius: 10px; padding: 12px 14px; margin-bottom: 16px; color: var(--red);
+}
+.detail-error b { display: block; font-size: 12.5px; margin-bottom: 6px; }
+.detail-error pre {
+  margin: 0; white-space: pre-wrap; word-break: break-word;
+  font-family: Consolas, "Microsoft YaHei", monospace; font-size: 12px; line-height: 1.6;
+}
 
 /* 对话附图：composer 缩略图托盘 + 消息气泡内图片 */
 .image-tray { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 12px; }

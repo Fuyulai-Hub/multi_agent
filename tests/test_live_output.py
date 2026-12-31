@@ -504,6 +504,23 @@ class LoadLiveOutputTests(unittest.TestCase):
         (self.workspace / "runs" / "r1.error.log").write_text("boom", encoding="utf-8")
         self.assertTrue(server.load_live_output(self.workspace, "r1")["run_finished"])
 
+    def test_failed_and_direct_terminal_events_stop_live_polling(self):
+        for event_type in ("run_failed", "baseline_failed", "direct_finished"):
+            with self.subTest(event_type=event_type):
+                (self.run_dir / "events.jsonl").write_text(
+                    json.dumps({"type": event_type, "payload": {}}) + "\n",
+                    encoding="utf-8",
+                )
+                self.assertTrue(server.live_run_done(self.run_dir, "r1"))
+                (self.run_dir / "events.jsonl").unlink()
+
+    def test_active_event_keeps_live_polling_alive(self):
+        (self.run_dir / "events.jsonl").write_text(
+            json.dumps({"type": "node_start", "payload": {}}) + "\n",
+            encoding="utf-8",
+        )
+        self.assertFalse(server.live_run_done(self.run_dir, "r1"))
+
     def test_bad_lines_do_not_stall_offset(self):
         self._write({"type": "start", "call_id": 1})
         with (self.run_dir / "llm_live.jsonl").open("a", encoding="utf-8") as handle:
@@ -543,6 +560,25 @@ class FrontendWiringTests(unittest.TestCase):
 
     def test_live_polling_wired_into_tick(self):
         self.assertIn("await pollLive();", self.js)
+
+    def test_polling_updates_chat_in_place_without_rebuilding_live_dom(self):
+        self.assertIn("function updateChat()", self.js)
+        self.assertIn("renderedChatKey !== chatStructureKey()", self.js)
+        self.assertIn("if (pre.textContent !== clipped.text)", self.js)
+
+    def test_toolbar_is_always_present_and_toggles_by_run(self):
+        self.assertIn('class="live-tools" data-run="${rid}" hidden', self.js)
+        self.assertIn('class="live-tools-count"', self.js)
+        self.assertIn("if (tools) tools.hidden = true;", self.js)
+        self.assertIn("tools.hidden = false;", self.js)
+
+    def test_restored_and_historical_outputs_are_reconnected(self):
+        self.assertIn("hydrateLiveFromTraces", self.js)
+        self.assertIn("stream.checked", self.js)
+        self.assertIn("some((stream) => !stream.finished)", self.js)
+        self.assertIn('prev.status = "interrupted"', self.js)
+        self.assertIn("if (stream.oneShot) stream.finished = true;", self.js)
+        self.assertIn('"direct_finished"', self.js)
 
 
 if __name__ == "__main__":      # pragma: no cover

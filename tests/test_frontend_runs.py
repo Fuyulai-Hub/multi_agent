@@ -18,6 +18,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from frontend import server
 from frontend.server import load_runs
 
 
@@ -84,6 +85,91 @@ class LoadRunsSortTests(unittest.TestCase):
         self.assertEqual(runs[0]["verdict"], "fail")
         self.assertEqual(runs[0]["status"], "已完成")
         self.assertTrue(runs[0]["finished"])
+        self.assertFalse(runs[0]["failed"])
+        self.assertIs(runs[0]["error"], False)
+
+
+class TerminalEventTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.workspace = Path(self.tmp.name)
+        self.runs_dir = self.workspace / "runs"
+        self.run_dir = self.runs_dir / "r1"
+        self.run_dir.mkdir(parents=True)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _events(self, *events: dict, trailing: str = "") -> None:
+        body = "".join(json.dumps(event, ensure_ascii=False) + "\n" for event in events)
+        (self.run_dir / "events.jsonl").write_text(body + trailing, encoding="utf-8")
+
+    def test_run_failed_is_terminal_without_summary(self):
+        self._events(
+            {"type": "run_started", "ts": "2026-12-31T21:38:58+08:00",
+             "payload": {"requirement": "飞书需求"}},
+            {"type": "run_failed", "ts": "2026-12-31T21:38:59+08:00",
+             "payload": {"error": "环境变量未设置: FEISHU_APP_ID"}},
+        )
+        runs = server.load_runs(self.workspace)
+        self.assertEqual(len(runs), 1)
+        run = runs[0]
+        self.assertTrue(server.run_finished(self.run_dir, "r1"))
+        self.assertTrue(run["finished"])
+        self.assertTrue(run["failed"])
+        self.assertEqual(run["status"], "失败")
+        self.assertEqual(run["verdict"], "fail")
+        self.assertFalse(run["queued"])
+        self.assertIn("FEISHU_APP_ID", run["error"])
+        detail = server.load_run_detail(self.workspace, "r1")
+        self.assertTrue(detail["finished"])
+        self.assertTrue(detail["failed"])
+        self.assertEqual(detail["status"], "失败")
+        self.assertIn("FEISHU_APP_ID", detail["error"])
+
+    def test_baseline_failed_is_terminal_without_summary(self):
+        self._events({"type": "baseline_failed", "payload": {"error": "基线导入失败"}})
+        self.assertTrue(server.run_finished(self.run_dir, "r1"))
+        run = server.load_runs(self.workspace)[0]
+        self.assertTrue(run["failed"])
+        self.assertEqual(run["status"], "失败")
+
+    def test_direct_finished_event_fills_summary_fields(self):
+        self._events(
+            {"type": "direct_started", "payload": {"title": "小工具"}},
+            {"type": "direct_finished", "ts": "2026-12-24T00:40:19+08:00",
+             "payload": {"verdict": "pass", "steps": 5, "duration_s": 13.6}},
+        )
+        self.assertTrue(server.run_finished(self.run_dir, "r1"))
+        run = server.load_runs(self.workspace)[0]
+        self.assertTrue(run["finished"])
+        self.assertFalse(run["failed"])
+        self.assertEqual(run["status"], "已完成")
+        self.assertEqual(run["verdict"], "pass")
+        self.assertEqual(run["steps"], 5)
+        self.assertEqual(run["duration_s"], 13.6)
+        self.assertEqual(run["requirement_title"], "小工具")
+
+    def test_active_events_remain_running(self):
+        self._events(
+            {"type": "run_started", "payload": {"requirement": "正在执行"}},
+            {"type": "node_start", "payload": {"title": "需求评估"}},
+        )
+        self.assertFalse(server.run_finished(self.run_dir, "r1"))
+        run = server.load_runs(self.workspace)[0]
+        self.assertFalse(run["finished"])
+        self.assertFalse(run["failed"])
+
+    def test_terminal_event_survives_corrupt_trailing_partial_line(self):
+        self._events(
+            {"type": "run_started", "payload": {"requirement": "x"}},
+            {"type": "run_failed", "payload": {"error": "boom"}},
+            trailing='{"type":"partial"',
+        )
+        self.assertTrue(server.run_finished(self.run_dir, "r1"))
+        run = server.load_runs(self.workspace)[0]
+        self.assertTrue(run["failed"])
+        self.assertIn("boom", run["error"])
 
 
 if __name__ == "__main__":

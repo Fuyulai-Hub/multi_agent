@@ -90,6 +90,45 @@ def read_jsonl(path: Path) -> list[dict]:
     return rows
 
 
+_TERMINAL_EVENT_TYPES = {
+    "run_failed",
+    "baseline_failed",
+    "direct_finished",
+    "run_finished",
+}
+_TERMINAL_TAIL_BYTES = 64 * 1024
+
+
+def _tail_terminal_event(run_dir: Path) -> dict | None:
+    """从事件日志尾部找出最近的终态事件。
+
+    前置校验失败（run_failed / baseline_failed）与直接执行（direct_finished）
+    目前不会写 run_summary.json；只检查文件存在性会把已经明确结束的任务一直
+    显示成“进行中”。这里只看文件尾部，避免每次轮询扫描大型事件日志。
+    """
+    path = run_dir / "events.jsonl"
+    try:
+        size = path.stat().st_size
+        if size <= 0:
+            return None
+        with path.open("rb") as handle:
+            handle.seek(max(0, size - _TERMINAL_TAIL_BYTES))
+            chunk = handle.read().decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in reversed(chunk.splitlines()):
+        text = line.strip()
+        if not text:
+            continue
+        try:
+            event = json.loads(text)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(event, dict) and str(event.get("type") or "") in _TERMINAL_EVENT_TYPES:
+            return event
+    return None
+
+
 # 事件日志超过该时长无新增且没有 run_summary，视为运行已中断（服务进程被杀等），
 # 避免这类记录在列表里长期停在"进行中"（正常跑的流水线每隔几秒就有新事件）
 RUN_STALE_SECONDS = 600
@@ -157,16 +196,18 @@ def _live_stream_active(run_dir: Path) -> bool:
 
 
 def run_finished(run_dir: Path, run_id: str) -> bool:
-    """判定一次运行是否已结束：产出 run_summary，或异常终止（error.log / 事件长期无新增）。
+    """判定一次运行是否已结束：产出摘要、明确终态事件、异常日志或事件长期无新增。
 
     事件长期无新增的判据还要看实时模型流：流式单次上限 1800s，隐藏套件生成本身
     可能十几分钟不产生事件；若最后一条 live 记录仍是进行中的模型调用（或 live 文件
     本身刚更新过），绝不能把运行误判成已结束（docs/61 r6o 实测面板在第 600s 把仍在
     生成的运行标成「已完成」）。悬空 live 调用超过 40 分钟仍未收尾才按中断处理。
     """
-    if (run_dir / "run_summary.json").exists():
+    if (run_dir / "run_summary.json").exists() or (run_dir / "summary.json").exists():
         return True
     if (run_dir.parent / f"{run_id}.error.log").exists():
+        return True
+    if _tail_terminal_event(run_dir) is not None:
         return True
     events_path = run_dir / "events.jsonl"
     if not events_path.exists():
@@ -206,11 +247,16 @@ def _running_summary(run_dir: Path, run_id: str) -> dict:
     started_ts = None
     rollbacks = 0
     review_rejections = 0
+    terminal_event = None
     for event in read_jsonl(run_dir / "events.jsonl"):
         payload = event.get("payload") or {}
         etype = event.get("type")
+        if etype in _TERMINAL_EVENT_TYPES:
+            terminal_event = event
         if not title and etype == "run_started":
             title = payload.get("requirement") or ""
+        if not title and etype == "direct_started":
+            title = payload.get("title") or ""
         if not ts:
             ts = event.get("ts")
         if etype == "run_started":
@@ -221,6 +267,10 @@ def _running_summary(run_dir: Path, run_id: str) -> dict:
             rollbacks += 1
         elif etype == "review_rejected":
             review_rejections += 1
+    terminal_type = str((terminal_event or {}).get("type") or "")
+    terminal_payload = (terminal_event or {}).get("payload") or {}
+    if terminal_type == "direct_finished":
+        steps = int(terminal_payload.get("steps") or steps)
     # 缺陷数与已闭环数取最近一次发布的 bug_reports（测试节点每轮都会发布）
     bugs_total = 0
     bugs_fixed = 0
@@ -236,13 +286,31 @@ def _running_summary(run_dir: Path, run_id: str) -> dict:
     except (OSError, json.JSONDecodeError):
         pass
     duration_s = None
-    if started_ts:
+    if terminal_payload.get("duration_s") is not None:
         try:
-            duration_s = round((datetime.now().astimezone()
-                                - datetime.fromisoformat(str(started_ts))).total_seconds(), 1)
+            duration_s = round(float(terminal_payload["duration_s"]), 1)
         except (TypeError, ValueError):
             duration_s = None
+    if started_ts:
+        try:
+            end_at = (datetime.fromisoformat(str(terminal_event.get("ts")))
+                      if terminal_event and terminal_event.get("ts")
+                      else datetime.now().astimezone())
+            if duration_s is None:
+                duration_s = round(
+                    (end_at - datetime.fromisoformat(str(started_ts))).total_seconds(), 1
+                )
+        except (TypeError, ValueError):
+            pass
     ended = run_finished(run_dir, run_id)   # True = 已中断结束（无验收结论，按未通过计）
+    failed_event = terminal_event if terminal_type in ("run_failed", "baseline_failed") else None
+    failed = bool(failed_event)
+    error_text = str((failed_event or {}).get("payload", {}).get("error") or "") if failed_event else ""
+    verdict = (
+        "fail" if failed else
+        str(terminal_payload.get("verdict") or "fail") if terminal_type == "direct_finished" else
+        "fail" if ended else None
+    )
     queued = read_queued(run_dir)
     is_queued = bool(queued) and steps == 0 and not ended
     title = title or str(queued.get("title") or "")
@@ -250,7 +318,7 @@ def _running_summary(run_dir: Path, run_id: str) -> dict:
     return {
         "run_id": run_id,
         "requirement_title": title,
-        "verdict": "fail" if ended else None,
+        "verdict": verdict,
         "steps": steps,
         # docs/57：原来硬编码 0——运行中面板一直显示「0 回退 · 0 缺陷」，结束才刷新
         "rollbacks": rollbacks,
@@ -262,10 +330,11 @@ def _running_summary(run_dir: Path, run_id: str) -> dict:
         "profile": queued.get("profile"),
         "ts": ts,
         "finished": ended,            # False = 进行中
-        "status": "已完成" if ended else ("排队中" if is_queued else "进行中"),
+        "status": "失败" if failed else ("已完成" if ended else ("排队中" if is_queued else "进行中")),
         "queued": is_queued,
         "canceled": False,            # 取消标记只由 Leader 收尾写入 run_summary.canceled
-        "error": ended,
+        "failed": failed,
+        "error": error_text or ended,
     }
 
 
@@ -298,6 +367,7 @@ def load_runs(workspace: Path) -> list[dict]:
                 continue
             metrics = data.get("metrics") or {}
             canceled = bool(data.get("canceled"))
+            failed = bool(data.get("error"))
             runs.append({
                 "run_id": data.get("run_id") or run_id,
                 "requirement_title": data.get("requirement_title"),
@@ -312,9 +382,10 @@ def load_runs(workspace: Path) -> list[dict]:
                 "profile": metrics.get("profile"),
                 "ts": metrics.get("ts"),
                 "finished": True,
-                "status": "已终止" if canceled else "已完成",
+                "status": "已终止" if canceled else ("失败" if failed else "已完成"),
                 "canceled": canceled,
-                "error": False,
+                "failed": failed,
+                "error": str(data.get("error")) if failed else False,
             })
         elif (run_dir / "events.jsonl").exists():
             runs.append(_running_summary(run_dir, run_id))
@@ -334,8 +405,12 @@ def live_run_done(run_dir: Path, run_id: str) -> bool:
     调用误判成结束，面板在最需要实时输出的时刻反而停止轮询。实时流只在两种确定态下算完：
     ``run_summary.json`` 已落盘（Leader 收尾时已先关闭实时通道），或异常终止日志已落盘。
     """
-    return (run_dir / "run_summary.json").exists() or \
-        (run_dir.parent / f"{run_id}.error.log").exists()
+    return (
+        (run_dir / "run_summary.json").exists()
+        or (run_dir / "summary.json").exists()
+        or (run_dir.parent / f"{run_id}.error.log").exists()
+        or _tail_terminal_event(run_dir) is not None
+    )
 
 
 LIVE_FILE_NAME = "llm_live.jsonl"
@@ -513,6 +588,15 @@ def load_run_detail(workspace: Path, run_id: str) -> dict | None:
     # 无 run_summary.json 即仍在运行（error.log / 事件长期无新增视为已中断结束）
     finished = run_finished(run_dir, run_id)
     canceled = bool((summary or {}).get("canceled"))
+    terminal_event = _tail_terminal_event(run_dir)
+    terminal_type = str((terminal_event or {}).get("type") or "")
+    failed_event = terminal_event if terminal_type in ("run_failed", "baseline_failed") else None
+    failed = bool((summary or {}).get("error")) or bool(failed_event)
+    error_text = (
+        str((summary or {}).get("error") or "")
+        if summary else
+        str(((failed_event or {}).get("payload") or {}).get("error") or "")
+    )
     queued = read_queued(run_dir)
     is_queued = bool(queued) and not finished and not read_jsonl(events_path)
     return {
@@ -520,9 +604,11 @@ def load_run_detail(workspace: Path, run_id: str) -> dict | None:
         "summary": summary,
         "finished": finished,
         "canceled": canceled,
+        "failed": failed,
+        "error": error_text,
         "queued": is_queued,
-        "status": "已终止" if canceled else (
-            "已完成" if finished else ("排队中" if is_queued else "进行中")),
+        "status": "已终止" if canceled else ("失败" if failed else (
+            "已完成" if finished else ("排队中" if is_queued else "进行中"))),
         "events": read_jsonl(events_path),
         "llm_traces": read_jsonl(run_dir / "llm_traces.jsonl"),
         "report": report_path.read_text(encoding="utf-8") if report_path.exists() else "",

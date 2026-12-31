@@ -41,6 +41,9 @@ const state = {
   // 当前生效的联网搜索开关（config/inputs.yaml 的 websearch.*；provider/key 只读回显）
   websearch: { enabled: false, provider: "", keyless: false, available: false, reason: "", tools_nodes: [] },
 };
+/* 旧版后端尚未把 run_failed 纳入终态时，前端从事件流读到明确失败后记住结论，
+   避免下一次 /api/runs 轮询又把它覆盖回“排队中/进行中”。 */
+const terminalRunOverrides = new Map();
 
 /* 附图上传约束：与后端 mas/sources.py 的 IMAGE_SUFFIXES / MAX_IMAGES、
    frontend/server.py 的 IMAGE_MAX_BYTES（对齐 system.yaml vision.max_image_bytes 默认 5MB）一致；
@@ -65,8 +68,12 @@ document.querySelectorAll(".tab").forEach((btn) => {
 async function loadRuns() {
   const res = await fetch(API_BASE + "/api/runs");
   state.runs = await res.json();
+  state.runs.forEach((run) => {
+    const override = terminalRunOverrides.get(run.run_id);
+    if (override) Object.assign(run, override);
+  });
   syncLiveStreams();   // 页面刷新后仍在跑的运行：接上实时输出并纳入轮询
-  renderChat();        // 对话区里运行记录的状态随列表一起刷新
+  updateChat();        // 原位刷新状态，避免每轮轮询重建实时输出 DOM
   const ul = $("#runs");
   ul.innerHTML = "";
   if (!state.runs.length) {
@@ -75,15 +82,15 @@ async function loadRuns() {
   }
   state.runs.forEach((run) => {
     const running = run.finished === false;
-    const canceled = !!run.canceled;   // 用户手动终止：显示「已终止」且不展示验收判定
+    const view = runDisplayState(run);
     const li = document.createElement("li");
     li.className = "run-item" + (state.selectedRun === run.run_id ? " selected" : "");
     li.innerHTML = `
       <div class="rid">${run.run_id}</div>
       <div class="title">${escapeHtml(run.requirement_title || (running ? "（解析需求中…）" : "-"))}</div>
       <div class="meta">
-        <span class="badge ${running ? "running" : canceled ? "canceled" : "done"}">${running ? "进行中" : canceled ? "已终止" : "已完成"}</span>
-        ${!running && !canceled && run.verdict ? `<span class="badge ${run.verdict === "pass" ? "pass" : "fail"}">${run.verdict === "pass" ? "通过" : "未通过"}</span>` : ""}
+        <span class="badge ${view.cls}">${view.label}</span>
+        ${!running && !view.canceled && !view.failed && run.verdict ? `<span class="badge ${run.verdict === "pass" ? "pass" : "fail"}">${run.verdict === "pass" ? "通过" : "未通过"}</span>` : ""}
         <span>${run.steps ?? 0} 步</span><span>${run.rollbacks ?? 0} 回退</span><span>${run.bugs_total ?? 0} 缺陷</span>
       </div>`;
     li.addEventListener("click", () => selectRun(run.run_id));
@@ -95,18 +102,49 @@ async function loadRuns() {
 /* ---------------- 对话区 ---------------- */
 /* 一条用户消息 + 一条对应的运行记录气泡；点击气泡跳转该运行详情 */
 const chatMessages = [];
+let renderedChatKey = "";
+
+function runDisplayState(run) {
+  const running = !run || run.finished === false;
+  const errorText = run && typeof run.error === "string" ? run.error.trim() : "";
+  const failed = !!(run && (run.failed || run.status === "失败" || (run.finished && errorText)));
+  const canceled = !!(run && run.canceled);
+  const queued = running && run && run.status === "排队中";
+  return {
+    running,
+    failed,
+    canceled,
+    cls: running ? "running" : failed ? "fail" : canceled ? "canceled" : "done",
+    label: running ? (queued ? "排队中" : "进行中") : failed ? "失败" : canceled ? "已终止" : "已完成",
+  };
+}
+
+function runMetaText(run) {
+  if (!run) return "已提交，等待流水线启动…";
+  return `${run.steps ?? 0} 步 · ${run.rollbacks ?? 0} 回退 · ${run.bugs_total ?? 0} 缺陷${run.duration_s != null ? " · " + run.duration_s + "s" : ""}`;
+}
+
+function chatStructureKey() {
+  return JSON.stringify(chatMessages.map((m) => m.kind === "run"
+    ? `run:${m.runId}:${m.restored ? "restored" : "live"}`
+    : `user:${m.ts.getTime()}:${m.text}:${(m.images || []).length}`));
+}
+
+function runErrorText(run) {
+  return run && typeof run.error === "string" ? run.error.trim() : "";
+}
 
 /* 把「仍在运行」的记录接进实时通道：页面刷新、换标签页、或别人发起的运行都能续上。
-   已完成的运行不接（历史输出在运行详情的「思考过程」里看），避免无谓的请求。
-   对话区是会话级的（刷新后清空），所以同时补一条气泡——否则刷新后正在跑的运行
-   就没有地方显示实时输出了。 */
+   对话区是会话级的（刷新后清空），所以同时补一条气泡；最近一次运行即使已经结束，
+   也会接一次历史输出，让刷新后的对话气泡仍可展开查看模型输出。 */
 function syncLiveStreams() {
   let added = false;
   state.runs.forEach((run) => {
     if (run.finished !== false) return;
     if (!liveStreams.has(run.run_id)) {
       liveStreams.set(run.run_id, {
-        offset: 0, calls: new Map(), finished: false, loading: false, expanded: true,
+        offset: 0, calls: new Map(), finished: false, loading: false, checked: false,
+        expanded: true,
       });
       if (!chatMessages.some((m) => m.kind === "run" && m.runId === run.run_id)) {
         chatMessages.push({ kind: "run", runId: run.run_id, ts: new Date(), restored: true });
@@ -120,6 +158,15 @@ function syncLiveStreams() {
   if (!chatMessages.length && state.runs.length) {
     chatMessages.push({ kind: "run", runId: state.runs[0].run_id, ts: new Date(), restored: true });
     added = true;
+  }
+  // 最近一次运行即使已经结束，也续接一次实时通道（或从 trace 回填），
+  // 这样刷新页面后对话气泡里仍能展开/折叠完整模型输出。
+  const latest = state.runs[0];
+  if (latest && !liveStreams.has(latest.run_id)) {
+    liveStreams.set(latest.run_id, {
+      offset: 0, calls: new Map(), finished: false, loading: false, checked: false,
+      expanded: true, restored: true, oneShot: true,
+    });
   }
   return added;
 }
@@ -196,8 +243,8 @@ function buildLiveSkeleton(runId) {
         <span class="live-meta"></span>
       </summary>
       <div class="live-body">
-        <div class="live-section live-reasoning"><h5>思考链</h5><pre></pre><span class="live-clip" hidden></span></div>
         <div class="live-section live-output"><h5>模型输出</h5><pre></pre><span class="live-clip" hidden></span></div>
+        <div class="live-section live-reasoning"><h5>思考链</h5><pre></pre><span class="live-clip" hidden></span></div>
         <div class="live-error" hidden></div>
       </div>
     </details>`)
@@ -228,7 +275,11 @@ function updateLiveCall(el, call, runId) {
     section.hidden = !clipped.text;
     if (!clipped.text) return;
     const pre = section.querySelector("pre");
-    pre.textContent = clipped.text;
+    const followLive = !pre.dataset.liveReady
+      || pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
+    if (pre.textContent !== clipped.text) pre.textContent = clipped.text;
+    pre.dataset.liveReady = "1";
+    pre.dataset.liveFollow = followLive ? "1" : "0";
     const note = section.querySelector(".live-clip");
     if (note) {
       note.textContent = clipped.hidden ? `…已省略前 ${clipped.hidden} 字符（完整内容见运行详情「思考过程」）` : "";
@@ -243,9 +294,9 @@ function updateLiveCall(el, call, runId) {
   errorBox.hidden = !errors.length;
   errorBox.textContent = errors.join("\n");
   // 生成中：内容区自动贴底（仅当用户没有手动往上翻）
-  if (call.status === "streaming") {
+  if (call.status === "streaming" || el.open) {
     el.querySelectorAll(".live-section pre").forEach((pre) => {
-      if (pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40) pre.scrollTop = pre.scrollHeight;
+      if (pre.dataset.liveFollow === "1") pre.scrollTop = pre.scrollHeight;
     });
   }
 }
@@ -254,14 +305,20 @@ function updateLiveStream(runId) {
   const box = $(`#chat-messages .live-stream[data-run="${CSS.escape(runId)}"]`);
   const stream = liveStreams.get(runId);
   if (!box || !stream) return;
+  const tools = $(`#chat-messages .live-tools[data-run="${CSS.escape(runId)}"]`);
   const calls = Array.from(stream.calls.values());
-  const skeletonCount = box.querySelectorAll("details.live-call").length;
   if (!calls.length) {
     box.innerHTML = "";
     box.hidden = true;
+    if (tools) tools.hidden = true;
     return;
   }
   box.hidden = false;
+  if (tools) {
+    tools.hidden = false;
+    const count = tools.querySelector(".live-tools-count");
+    if (count) count.textContent = `${calls.length} 次模型调用`;
+  }
   // 逐块比对 call_id：新增调用就重建骨架（重建后按 liveOpen 恢复展开态），
   // 否则只刷新文本——不重建就不打断用户正在看的那一块。
   const rendered = Array.from(box.querySelectorAll("details.live-call")).map((el) => el.dataset.call);
@@ -294,8 +351,11 @@ async function fetchLive(runId) {
     if (!res.ok) return;
     const data = await res.json();
     stream.offset = data.offset ?? stream.offset;
-    stream.finished = !!data.run_finished && !data.unfinished;
+    const terminalDone = !!data.run_finished;
+    stream.finished = terminalDone;
     (data.calls || []).forEach((call) => {
+      // 运行已有明确终态但调用缺 end 行：收尾成「中断」，不要永远显示“生成中”或继续轮询。
+      if (terminalDone && call.status === "streaming") call = { ...call, status: "interrupted" };
       const prev = stream.calls.get(call.call_id);
       if (!prev) {
         stream.calls.set(call.call_id, {
@@ -320,14 +380,22 @@ async function fetchLive(runId) {
       if (!liveOpen.has(key)) {
         // 默认态：生成中自动展开（要看的就是它），已收尾的调用收起（避免一次运行几十次
         // 调用把气泡撑成几米长）。之后一律以用户手动操作为准。
-        liveOpen.set(key, call.status === "streaming");
+        liveOpen.set(key, call.status === "streaming" && stream.expanded !== false);
       }
     });
+    if (terminalDone) {
+      stream.calls.forEach((prev) => {
+        if (prev.status === "streaming") prev.status = "interrupted";
+      });
+    }
+    // 已终态的历史运行只回填一次；旧版后端可能还不认识终态事件，不能因此永久轮询。
+    if (stream.oneShot) stream.finished = true;
     updateLiveStream(runId);
   } catch {
     /* 实时通道是旁路：拉取失败不打断主界面，下个轮询周期再试 */
   } finally {
     stream.loading = false;
+    stream.checked = true;
   }
 }
 
@@ -343,21 +411,72 @@ function setLiveExpanded(runId, expanded) {
 }
 
 function liveStreamHtml(runId) {
+  const rid = escapeHtml(runId);
+  return `<div class="live-tools" data-run="${rid}" hidden>
+      <span class="live-tools-title">模型实时输出</span>
+      <span class="live-tools-count"></span>
+      <span class="live-tools-spacer"></span>
+      <button type="button" class="live-toggle" data-run="${rid}" data-expand="1"
+        title="展开本次运行所有模型调用的实时输出">展开全部</button>
+      <button type="button" class="live-toggle" data-run="${rid}" data-expand="0"
+        title="收起本次运行所有模型调用的实时输出">收起全部</button>
+    </div>
+    <div class="live-stream" data-run="${rid}" hidden></div>`;
+}
+
+/* 历史运行没有 llm_live.jsonl（实时通道上线前或关闭时）时，用已落盘的 trace
+   回填成同一套可折叠块；只读定稿，不参与任何执行/裁决。 */
+function hydrateLiveFromTraces(runId, detail) {
   const stream = liveStreams.get(runId);
-  const hasCalls = stream && stream.calls.size > 0;
-  const tools = hasCalls
-    ? `<button type="button" class="live-toggle" data-run="${escapeHtml(runId)}" data-expand="1"
-         title="展开本次运行所有模型调用的实时输出">展开全部</button>
-       <button type="button" class="live-toggle" data-run="${escapeHtml(runId)}" data-expand="0"
-         title="收起本次运行所有模型调用的实时输出">收起全部</button>`
-    : "";
-  return `<div class="live-stream" data-run="${escapeHtml(runId)}"${hasCalls ? "" : " hidden"}></div>
-    ${hasCalls ? `<div class="live-tools">${tools}</div>` : ""}`;
+  if (!stream || !stream.checked || detail.finished === false
+      || (stream.source && stream.source.includes("traces"))) return;
+  const traces = detail.llm_traces || [];
+  if (!traces.length) return;
+  const hadLiveCalls = stream.calls.size > 0;
+  traces.forEach((trace, index) => {
+    const callId = index + 1;
+    const existing = stream.calls.get(callId);
+    if (existing) {
+      if (existing.status === "streaming" || existing.status === "interrupted") {
+        existing.status = trace.error ? "error" : "ok";
+      }
+      if (!existing.reasoning && trace.reasoning) existing.reasoning = trace.reasoning;
+      if (!existing.output && trace.output) existing.output = trace.output;
+      if (trace.error && !(existing.errors || []).includes(String(trace.error))) {
+        existing.errors = [...(existing.errors || []), String(trace.error)];
+        existing.status = "error";
+      }
+      existing.chars = Math.max(existing.chars || 0, (existing.output || "").length);
+      return;
+    }
+    stream.calls.set(callId, {
+      call_id: callId,
+      agent: trace.agent || "",
+      node: trace.node || "",
+      title: "",
+      task_kind: trace.task_kind || "",
+      iteration: trace.iteration ?? null,
+      model: trace.model || "",
+      status: trace.error ? "error" : "ok",
+      reasoning: trace.reasoning || "",
+      output: trace.output || "",
+      tools: [],
+      errors: trace.error ? [String(trace.error)] : [],
+      retrying: false,
+      chars: (trace.output || "").length,
+      dropped: 0,
+    });
+    liveOpen.set(liveKey(runId, callId), false);
+  });
+  stream.source = hadLiveCalls ? "live+traces" : "traces";
+  stream.finished = true;
+  updateLiveStream(runId);
 }
 
 function renderChat() {
   const box = $("#chat-messages");
   if (!chatMessages.length) {
+    renderedChatKey = "";
     box.innerHTML = '<div class="empty" style="height:80px">暂无对话，输入需求后按 Enter 发送</div>';
     return;
   }
@@ -376,11 +495,9 @@ function renderChat() {
         </div>`;
       }
       const run = state.runs.find((r) => r.run_id === m.runId);
-      const running = !run || run.finished === false;
-      const canceled = !!(run && run.canceled);
-      const meta = run
-        ? `${run.steps ?? 0} 步 · ${run.rollbacks ?? 0} 回退 · ${run.bugs_total ?? 0} 缺陷${run.duration_s != null ? " · " + run.duration_s + "s" : ""}`
-        : "已提交，等待流水线启动…";
+      const view = runDisplayState(run);
+      const meta = runMetaText(run);
+      const errorText = runErrorText(run);
       // 刷新后补回的气泡没有用户消息原文：用运行标题顶上，并标注是恢复的会话
       const title = m.restored && run && run.requirement_title
         ? `<div class="msg-title">${escapeHtml(run.requirement_title)}</div>`
@@ -388,13 +505,14 @@ function renderChat() {
       return `<div class="msg run-msg" data-run="${escapeHtml(m.runId)}">
         <div class="bubble">
           <div class="msg-head">
-            <span class="badge ${running ? "running" : canceled ? "canceled" : "done"}">${running ? "进行中" : canceled ? "已终止" : "已完成"}</span>
-            ${run && run.verdict && !canceled ? `<span class="badge ${run.verdict === "pass" ? "pass" : "fail"}">${run.verdict === "pass" ? "通过" : "未通过"}</span>` : ""}
+            <span class="badge msg-status ${view.cls}">${view.label}</span>
+            <span class="badge msg-verdict ${run && run.verdict === "pass" ? "pass" : "fail"}"${run && run.verdict && !view.running && !view.canceled && !view.failed ? "" : " hidden"}>${run && run.verdict === "pass" ? "通过" : "未通过"}</span>
             <code>${escapeHtml(m.runId)}</code>
             ${m.restored ? '<span class="msg-restored" title="页面刷新后自动接回的运行（原文不在本会话里）">已接回</span>' : ""}
           </div>
           ${title}
           <div class="msg-meta">${escapeHtml(meta)}</div>
+          <div class="msg-error"${view.failed && errorText ? "" : " hidden"}>${escapeHtml(errorText)}</div>
           ${liveStreamHtml(m.runId)}
           <div class="msg-actions">
             <button type="button" class="msg-link" data-run="${escapeHtml(m.runId)}"
@@ -405,13 +523,62 @@ function renderChat() {
       </div>`;
     })
     .join("");
-  // 整块重绘后把已加载的实时内容重新灌回骨架（否则轮询会把它清空）
+  // 仅在消息结构变化时整块重绘；常规轮询走 updateChat() 原位更新。
   const keepBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
   box.innerHTML = html;
+  renderedChatKey = chatStructureKey();
   chatMessages.forEach((m) => {
     if (m.kind === "run" && liveStreams.has(m.runId)) updateLiveStream(m.runId);
   });
   if (keepBottom) box.scrollTop = box.scrollHeight;
+}
+
+function updateRunBubble(el, run) {
+  if (!el) return;
+  const view = runDisplayState(run);
+  const status = el.querySelector(".msg-status");
+  if (status) {
+    status.className = `badge msg-status ${view.cls}`;
+    status.textContent = view.label;
+  }
+  const verdict = el.querySelector(".msg-verdict");
+  if (verdict) {
+    const showVerdict = !!(run && run.verdict && !view.running && !view.canceled && !view.failed);
+    verdict.hidden = !showVerdict;
+    if (showVerdict) {
+      verdict.className = `badge msg-verdict ${run.verdict === "pass" ? "pass" : "fail"}`;
+      verdict.textContent = run.verdict === "pass" ? "通过" : "未通过";
+    }
+  }
+  const meta = el.querySelector(".msg-meta");
+  if (meta) meta.textContent = runMetaText(run);
+  const errorBox = el.querySelector(".msg-error");
+  if (errorBox) {
+    const errorText = view.failed ? runErrorText(run) : "";
+    errorBox.hidden = !errorText;
+    if (errorBox.textContent !== errorText) errorBox.textContent = errorText;
+  }
+  const bubble = el.querySelector(".bubble");
+  if (bubble) bubble.classList.toggle("run-failed", view.failed);
+}
+
+function updateChat() {
+  const box = $("#chat-messages");
+  if (!chatMessages.length) {
+    if (renderedChatKey) renderChat();
+    return;
+  }
+  if (renderedChatKey !== chatStructureKey()) {
+    renderChat();
+    return;
+  }
+  chatMessages.forEach((m) => {
+    if (m.kind !== "run") return;
+    const run = state.runs.find((r) => r.run_id === m.runId);
+    const el = box.querySelector(`.msg.run-msg[data-run="${CSS.escape(m.runId)}"]`);
+    updateRunBubble(el, run);
+    if (liveStreams.has(m.runId)) updateLiveStream(m.runId);
+  });
 }
 
 $("#chat-messages").addEventListener("click", (ev) => {
@@ -450,8 +617,43 @@ async function selectRun(runId) {
   });
   const res = await fetch(API_BASE + `/api/run?id=${encodeURIComponent(runId)}`);
   const detail = await res.json();
+  const terminalEvent = [...(detail.events || [])].reverse()
+    .find((event) => ["run_failed", "baseline_failed", "direct_finished"].includes(event.type));
+  if (terminalEvent) {
+    const payload = terminalEvent.payload || {};
+    const isFailure = terminalEvent.type === "run_failed" || terminalEvent.type === "baseline_failed";
+    const verdict = isFailure ? "fail" : (payload.verdict || "fail");
+    const errorText = isFailure ? String(payload.error || payload.reason || "运行失败") : "";
+    const override = isFailure
+      ? { finished: true, failed: true, status: "失败", verdict, error: errorText }
+      : { finished: true, failed: false, canceled: false, status: "已完成", verdict,
+          steps: payload.steps, duration_s: payload.duration_s, error: false };
+    terminalRunOverrides.set(runId, override);
+    Object.assign(detail, override);
+    if (!isFailure && !detail.summary) {
+      detail.summary = {
+        run_id: runId, verdict, steps: payload.steps, rollbacks: 0, review_rejections: 0,
+        bugs_total: 0, bugs_fixed: 0,
+        metrics: { duration_s: payload.duration_s, ts: detail.ts || "" },
+      };
+    }
+    const run = state.runs.find((item) => item.run_id === runId);
+    if (run) Object.assign(run, override);
+    activeRuns.delete(runId);
+    const stream = liveStreams.get(runId);
+    if (stream) {
+      stream.oneShot = true;
+      if (stream.checked) stream.finished = true;
+      stream.calls.forEach((call) => {
+        if (call.status === "streaming") call.status = "interrupted";
+      });
+      updateLiveStream(runId);
+    }
+    updateChat();
+  }
+  hydrateLiveFromTraces(runId, detail);
   // 数据无变化时跳过重绘（避免轮询打断用户展开的折叠面板/滚动位置）
-  const key = `${runId}|${(detail.events || []).length}|${(detail.llm_traces || []).length}|${detail.finished}`;
+  const key = `${runId}|${(detail.events || []).length}|${(detail.llm_traces || []).length}|${detail.finished}|${detail.failed}|${detail.status}`;
   const openTraces = [];
   if (renderCache.runId === runId) {
     if (renderCache.key === key) return;
@@ -469,13 +671,17 @@ function renderRunDetail(detail, openTraces = []) {
   const m = s.metrics || {};
   const iter = s.iterations || {};
   const canceled = !!detail.canceled;
+  const failed = !!detail.failed;
+  const failureText = failed && detail.error ? String(detail.error) : "";
   const verdictCard = canceled
     ? ["验收", "已终止", "orange"]   // 用户手动终止：无验收结论，不做通过/未通过判定
-    : detail.finished === false
-      ? ["验收", "进行中…", "orange"]
-      : !s.verdict
-        ? ["验收", "异常中断", "red"]   // 无验收结论：服务中断/线程异常，未跑完
-        : ["验收", s.verdict === "pass" ? "通过" : "未通过", s.verdict === "pass" ? "green" : "red"];
+    : failed
+      ? ["验收", "执行失败", "red"]
+      : detail.finished === false
+        ? ["验收", "进行中…", "orange"]
+        : !s.verdict
+          ? ["验收", "异常中断", "red"]   // 无验收结论：服务中断/线程异常，未跑完
+          : ["验收", s.verdict === "pass" ? "通过" : "未通过", s.verdict === "pass" ? "green" : "red"];
   const cards = [
     verdictCard,
     ["总步数", s.steps ?? "-", ""],
@@ -528,6 +734,7 @@ function renderRunDetail(detail, openTraces = []) {
     <div class="cards">${cards
       .map(([label, value, cls]) => `<div class="card"><div class="label">${label}</div><div class="value ${cls}">${value}</div></div>`)
       .join("")}</div>
+    ${failureText ? `<div class="detail-error"><b>失败原因</b><pre>${escapeHtml(failureText)}</pre></div>` : ""}
     <div class="detail-block">
       <h3>执行步骤</h3>
       ${renderSteps(detail.events || [])}
@@ -1757,6 +1964,6 @@ initLlmControls();
 refreshSkillsToggle();
 refreshWebsearchToggle();
 loadRuns().then(() => {
-  // 页面重开/刷新后：仍在运行的记录自动接上实时输出并开始轮询
-  if (activeRuns.size) startPolling();
+  // 页面重开/刷新后：运行中的记录（以及待回填一次的最近历史输出）自动接上实时通道
+  if (activeRuns.size || [...liveStreams.values()].some((stream) => !stream.finished)) startPolling();
 });
